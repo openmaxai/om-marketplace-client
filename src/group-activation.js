@@ -375,7 +375,8 @@ export function createGroupActivation({
           logger.warn(`activation: write event (${what(ev)}) not checked (${err.message})`);
         }
       }
-      events = events.filter((e) => e.targets.size > 0 || !e.listedAll);
+      // A handled event is kept CONFIRM_WAIT_MS after it started so the starter message of its write still finds it.
+      events = events.filter((e) => e.targets.size > 0 || !e.listedAll || now() - e.startedAt < CONFIRM_WAIT_MS);
       try {
         await passive();
       } catch (err) {

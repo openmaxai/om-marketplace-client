@@ -482,6 +482,32 @@ test('a restart refused for the key (401 or 403) ends the write event: no other 
   assert.equal(f.restarted().length, 1);
 });
 
+test('starter message: a tick between the write and the welcome does not lose an event already handled', async (t) => {
+  const f = await harness(t);
+  f.dash.groups.set(DM, idle(DM));
+  const a = f.make();
+  await f.write(a);
+  assert.deepEqual(f.restarted(), [DM], 'the idle DM group is restarted at once');
+  await a.tick();
+  assert.deepEqual(await a.welcome(A1, { conversationId: 'cv-1' }), { until: f.clock.t + CONFIRM_WAIT_MS, group: DM });
+  f.advance(1000);
+  f.marker(DM, [[A1, S1]]);
+  assert.equal(a.welcomeHold(A1), 'confirmed');
+  f.advance(CONFIRM_WAIT_MS);
+  await a.tick();
+  assert.equal(await a.welcome(A1, { conversationId: 'cv-1' }), null, 'a handled event is dropped after CONFIRM_WAIT_MS');
+});
+
+test('single mode: a tick between the write and the welcome does not lose an event already handled', async (t) => {
+  const f = await harness(t, { mode: 'single' });
+  f.dash.groups.set('origin', idle('origin'));
+  const a = f.make();
+  await f.write(a);
+  assert.deepEqual(f.restarted(), ['origin']);
+  await a.tick();
+  assert.equal((await a.welcome(A1)).group, 'origin');
+});
+
 test('single mode: the Origin group is the one target and the DM group of a starter message', async (t) => {
   const f = await harness(t, { mode: 'single' });
   f.dash.groups.set('origin', idle('origin', { stateKind: 'working' }));
