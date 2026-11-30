@@ -6,7 +6,7 @@ import path from 'node:path';
 import { ROOT, tmpHome } from './helpers.js';
 import {
   INJECT_MAX_TOKENS, SHARD_BUDGET, SHARD_HEADER_RESERVE, declaration, declarationsReady, ensureDeclarations, estimateTokens, findHookSyncScript, hooksPresent,
-  agyHookFile, noteRuntimes, parseRole, readSlots, roleLines, shardName, shardsDir, syncHooks, writeSlots,
+  agyHookFile, agyNoted, noteRuntimes, parseRole, readSlots, roleLines, shardName, shardsDir, syncHooks, writeSlots,
 } from '../src/shards.js';
 import {
   DATA_LABEL, DATA_LINE, GROUP_MARKER_DIR, MARKER_FILE, PRIORITY_LINE, composeParts, emitSlot, groupMarkerFile, readGroupMarker, readGroupMarkers,
@@ -485,15 +485,24 @@ test('shard 1 with the largest template and its markers stays far inside the 5.5
   assert.ok(Math.min(...runs) < 1000, `emitSlot(1) took ${runs.map((x) => x.toFixed(1)).join(', ')} ms`);
 });
 
-// Kept last: a group seen running agy is remembered for the life of the process.
-test('once a session group is seen running agy, its hook file is needed too', () => {
+test('the agy hook file is needed only while the latest list shows a group running agy, per zylos instance', () => {
   const z = zylos();
+  const other = zylos();
   const home = tmpHome();
-  configure(z, { runtime: 'claude', session_mode: 'multi' });
-  writeSlotHooks(z);
-  writeSlotHooks(z, { runtime: 'codex' });
-  noteRuntimes(['claude', 'codex']);
+  for (const dir of [z, other]) {
+    configure(dir, { runtime: 'claude', session_mode: 'multi' });
+    writeSlotHooks(dir);
+    writeSlotHooks(dir, { runtime: 'codex' });
+  }
+  noteRuntimes(z, ['claude', 'codex']);
   assert.equal(hooksPresent(z, { home }), true);
-  noteRuntimes(['claude', 'agy']);
+  noteRuntimes(z, ['claude', 'agy']);
+  assert.equal(agyNoted(z), true);
   assert.equal(hooksPresent(z, { home }), false);
+  assert.equal(hooksPresent(other, { home }), true, 'another instance is not affected');
+  noteRuntimes(z, ['claude'], { complete: false });
+  assert.equal(hooksPresent(z, { home }), false, 'a partial list does not clear it');
+  noteRuntimes(z, ['claude']);
+  assert.equal(agyNoted(z), false);
+  assert.equal(hooksPresent(z, { home }), true, 'no agy group runs any more');
 });

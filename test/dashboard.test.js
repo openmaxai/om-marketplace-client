@@ -71,6 +71,26 @@ test('the address comes only from host and port of the Dashboard config, with de
   assert.equal(dashboardAddress(setup({ dashboardConfig: '{oops' }).zylosDir).origin, 'http://127.0.0.1:3470');
 });
 
+test('a Dashboard host that is not a loopback address is never contacted: the key is not sent and the Dashboard counts as unusable', async () => {
+  for (const host of ['10.0.0.5', 'dashboard.example.com', 'fe80::1', '127.0.0.2']) {
+    const s = setup({ dashboardConfig: { host } });
+    assert.equal(dashboardAddress(s.zylosDir).origin, null, host);
+    const fake = fakeDashboard();
+    const d = make(s, fake);
+    for (const call of [() => d.check(), () => d.group('origin'), () => d.runningGroups(), () => d.restart('origin', { runId: 'run-1' })]) {
+      const err = await call().catch((e) => e);
+      assert.equal(err.kind, 'not_local', host);
+      assert.ok(credentialUnavailable(err));
+    }
+    assert.deepEqual(fake.calls, [], `nothing sent to ${host}`);
+  }
+  const state = { alerts: {}, setAlert(k, m) { this.alerts[k] = m; return true; }, clearAlert() {} };
+  const lines = [];
+  createCredentialAlert({ state, logger: { warn: (l) => lines.push(l), info: () => {} } })
+    .unavailable(new DashboardError('dashboard host 10.0.0.5 is not a loopback address; not used', { kind: 'not_local' }));
+  assert.match(state.alerts[CREDENTIAL_ALERT], /not a loopback address.*only to 127\.0\.0\.1, ::1 or localhost/);
+});
+
 test('the key file is written 0600 with name, scope and creation time; an unusable file reads as no key', () => {
   const s = setup();
   assert.equal(mode(keyFile(s.dataDir)), 0o600);

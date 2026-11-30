@@ -32,6 +32,7 @@ const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 const IPV6_RE = /^[0-9A-Fa-f:.]{2,45}$/;
 const CODE_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const WILDCARD = { '0.0.0.0': '127.0.0.1', '::': '::1' };
+const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 const PRESENCE = new Set(['running', 'starting', 'not_running', 'unknown']);
 const STATE_KINDS = new Set(['working', 'idle', 'starting', 'stopping', 'offline', 'unknown']);
 const FLAGS = ['queued', 'blocked', 'waitingSlot', 'startFailed', 'unreadable', 'noResponse'];
@@ -50,6 +51,7 @@ export const keyFile = (dataDir) => path.join(dataDir, KEY_FILE);
 
 // Only host and port are read from the Dashboard config; any other field (the password hash among them) is not kept.
 // A missing, unreadable or invalid value falls back to its default; a wildcard listen address is reached on loopback.
+// The key travels over plain HTTP, so a host other than LOOPBACK gives origin null (not used).
 export function dashboardAddress(zylosDir) {
   let cfg = null;
   try { cfg = JSON.parse(fs.readFileSync(dashboardConfigFile(zylosDir), 'utf8')); } catch { /* defaults */ }
@@ -58,7 +60,15 @@ export function dashboardAddress(zylosDir) {
   if (!HOST_RE.test(host) && !(host.includes(':') && IPV6_RE.test(host))) host = DEFAULT_HOST;
   const n = typeof cfg?.port === 'string' && /^\d{1,5}$/.test(cfg.port) ? Number(cfg.port) : cfg?.port;
   const port = Number.isInteger(n) && n >= 1 && n <= 65535 ? n : DEFAULT_PORT;
+  if (!LOOPBACK.has(host.toLowerCase())) return { host, port, origin: null };
   return { host, port, origin: `http://${host.includes(':') ? `[${host}]` : host}:${port}` };
+}
+
+// The origin of the Dashboard; throws a not_local DashboardError when its host is not a loopback address.
+function originOf(zylosDir) {
+  const { host, origin } = dashboardAddress(zylosDir);
+  if (!origin) throw new DashboardError(`dashboard host ${host} is not a loopback address; not used`, { kind: 'not_local' });
+  return origin;
 }
 
 // The stored key record {name, scope, key, created_at}, or null when there is none or it is unusable (not a regular
@@ -85,7 +95,8 @@ export function removeKey(dataDir) {
   fs.rmSync(keyFile(dataDir), { force: true });
 }
 
-// kind: 'no_credential' (no usable key file), 'credential' (key refused: 401, or 403 insufficient_scope), 'unreachable'
+// kind: 'no_credential' (no usable key file), 'not_local' (the configured host is not a loopback address), 'credential'
+// (key refused: 401, or 403 insufficient_scope), 'unreachable'
 // (network error, timeout, redirect, 5xx on the exchange), 'not_found' (404), 'unavailable' (5xx on a read, such as
 // an unreadable group catalog), 'invalid' (other refusal, or an answer that cannot be read). Messages carry the
 // method, path, status and code only.
@@ -98,7 +109,7 @@ export class DashboardError extends Error {
 }
 
 // True when the error means no group can be restarted at all; the other kinds concern one request.
-export const credentialUnavailable = (err) => err instanceof DashboardError && ['no_credential', 'credential', 'unreachable'].includes(err.kind);
+export const credentialUnavailable = (err) => err instanceof DashboardError && ['no_credential', 'not_local', 'credential', 'unreachable'].includes(err.kind);
 
 const errorCode = (data) => {
   const c = data?.error?.code ?? data?.code;
@@ -192,7 +203,7 @@ export function createDashboard({
     if (!rec) throw new DashboardError('no Dashboard API key', { kind: 'no_credential' });
     // A new key (issued again by the install hooks) is tried at once, whatever the backoff.
     if (now() < retryAt && rec.key === failedKey) throw lastError;
-    const { origin } = dashboardAddress(zylosDir);
+    const origin = originOf(zylosDir);
     const label = 'dashboard POST /api/auth/token';
     try {
       const r = await send(new URL('/api/auth/token', origin), 'POST', { Authorization: `Bearer ${rec.key}`, Accept: 'application/json' }, label);
@@ -228,7 +239,7 @@ export function createDashboard({
   }
 
   async function get(pathname, query = {}) {
-    const url = new URL(pathname, dashboardAddress(zylosDir).origin);
+    const url = new URL(pathname, originOf(zylosDir));
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, String(v));
     const label = `dashboard GET ${pathname}`;
     const call = async (force) => {
@@ -274,11 +285,12 @@ export function createDashboard({
       if (typeof id !== 'string' || !id || typeof runId !== 'string' || !runId) throw new TypeError('invalid restart target');
       const pathname = `/api/groups/${encodeURIComponent(id)}/actions/restart`;
       const label = `dashboard POST ${pathname}`;
+      const url = new URL(pathname, originOf(zylosDir));
       const t = await getToken();
       let r;
       try {
         r = await sendJson({
-          fetchImpl, url: new URL(pathname, dashboardAddress(zylosDir).origin), method: 'POST', timeoutMs, label, signal,
+          fetchImpl, url, method: 'POST', timeoutMs, label, signal,
           headers: { Authorization: `Bearer ${t}`, Accept: 'application/json', 'Content-Type': 'application/json' },
           body: { runId, sessionId: sessionId ?? null },
         });
@@ -301,6 +313,7 @@ const ADVICE = {
     + ' (run hooks/post-upgrade.js of this component to issue it)',
   credential: 'the Dashboard refused the API key; run hooks/post-upgrade.js of this component to issue a new one',
   unreachable: 'the Dashboard is not reachable; check that the zylos dashboard service is running',
+  not_local: 'the Dashboard config names a host that is not this machine; the API key is sent only to 127.0.0.1, ::1 or localhost',
 };
 
 // The CREDENTIAL_ALERT, raised while the Dashboard cannot be used (credentialUnavailable) and cleared once it can. The

@@ -330,8 +330,13 @@ export function createTemplates({
   }
 
   async function write(it, body, queue) {
+    const m = mode();
+    if (m === null) {
+      logger.info(`template intent ${it.id} waits: the zylos session mode cannot be read`);
+      return 'deferred';
+    }
     if (!declarationsReady(zylosDir)) {
-      if (usesSessionGroups(mode())) hooksMissing();
+      if (usesSessionGroups(m)) hooksMissing();
       else if (runtimeOf(zylosDir) === 'codex') return hooksPending(it, body, queue);
     } else {
       hooksReady();
@@ -481,7 +486,7 @@ export function createTemplates({
       for (const it of queue) {
         if (!isTemplateIntent(it) || !LIVE.has(it.status)) continue;
         if (Date.parse(it.expires_at) <= t) {
-          if (it.op === 'write_template' && !declarationsReady(zylosDir) && !usesSessionGroups(mode()) && runtimeOf(zylosDir) === 'codex') hooksAlert();
+          if (it.op === 'write_template' && !declarationsReady(zylosDir) && mode() === 'legacy' && runtimeOf(zylosDir) === 'codex') hooksAlert();
           logger.warn(`template intent ${it.id} expired before it was run; dropped`);
           setIntent(it.id, null);
           continue;

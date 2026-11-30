@@ -72,6 +72,7 @@ export const CONTROL_ACK_DEADLINE_S = 6 * 60 * 60;
 export const CONTROL_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_SAMPLE_GAP_MS = 2.5 * ACTIVATION_CHECK_MS;
 const HISTORY_KEEP_MS = 2 * 24 * 60 * 60 * 1000;
+const MAX_DEFERRED = 50;
 // Control queue states in which the request may still be delivered.
 const OUTSTANDING = new Set(['pending', 'running']);
 const EPOCH = new Date(0).toISOString();
@@ -208,8 +209,14 @@ export function createActivation({
     return d;
   });
   const credential = createCredentialAlert({ state, logger, now });
-  const groups = createGroupActivation({ state, dataDir, logger, dashboard, mode, credential, flush, now });
-  const onGroups = () => usesSessionGroups(mode());
+  const groups = createGroupActivation({ state, dataDir, zylosDir, logger, dashboard, mode, credential, flush, now });
+  // Writes and removals recorded while the session mode could not be read; recorded at the next tick that reads it.
+  let deferred = [];
+  const defer = (kind, args) => {
+    deferred = [...deferred, { kind, args }].slice(-MAX_DEFERRED);
+    logger.info(`activation: zylos session mode unreadable; the template ${kind} of adoption ${args.adoptionId} is recorded once it is read`);
+    return 'deferred';
+  };
   let sampledAt = null;
   let turnWarned = false;
   let imWarned = false;
@@ -662,6 +669,14 @@ export function createActivation({
       logger.debug('activation: zylos session mode unreadable; check skipped');
       return 'mode_unreadable';
     }
+    for (const { kind, args } of deferred.splice(0)) {
+      try {
+        if (kind === 'write') api.recordWrite(args);
+        else api.recordRemove(args);
+      } catch (err) {
+        logger.warn(`activation: deferred template ${kind} of adoption ${args.adoptionId} not recorded (${err.message})`);
+      }
+    }
     if (usesSessionGroups(m)) {
       await checkDashboard();
       return groups.tick();
@@ -730,14 +745,16 @@ export function createActivation({
     logger.error(`activation: earlier adoptions not seeded: ${err.message}`);
   }
 
-  return {
+  const api = {
     ACTIVATION_CHECK_MS,
     // A template write the market accepted: the adoption must show up with this rendered bundle. A rewrite of the
     // bundle the current session already shows (per the latest marker, with no change of it waiting) needs no session:
     // it is reported as activated at once. userInitiated: the user ordered the write (the record then takes the quick
     // requests on update_requests).
     recordWrite({ adoptionId, renderedSha, at, userInitiated = false }) {
-      if (onGroups()) return groups.recordWrite({ adoptionId, renderedSha, at });
+      const m = mode();
+      if (m === null) return defer('write', { adoptionId, renderedSha, at, userInitiated });
+      if (usesSessionGroups(m)) return groups.recordWrite({ adoptionId, renderedSha, at });
       if (!validTarget({ adoption_id: adoptionId, rendered_sha256: renderedSha })) return 'invalid';
       const p = read().pending;
       const waiting = p?.targets.some((x) => x.adoption_id === adoptionId) || p?.removed.includes(adoptionId);
@@ -761,7 +778,9 @@ export function createActivation({
     },
     // A template uninstall that took the adoption out of its slot: it must be gone from the next session.
     recordRemove({ adoptionId, at }) {
-      if (onGroups()) return groups.recordRemove({ adoptionId, at });
+      const m = mode();
+      if (m === null) return defer('removal', { adoptionId, at });
+      if (usesSessionGroups(m)) return groups.recordRemove({ adoptionId, at });
       if (!isCanonicalUuid(adoptionId)) return undefined;
       merge(adoptionId, at, (q) => {
         if (q.removed.includes(adoptionId) && Date.parse(at) <= Date.parse(q.written_at)) return;
@@ -789,8 +808,11 @@ export function createActivation({
       logger.info(`activation: adoption ${adoptionId} was reported as inject missing; its activation is no longer awaited`);
     },
     // True while a write of the adoption waits for a session that is still being asked for (not stuck).
+    // While the session mode cannot be read a held message stays held (until its hold time).
     isPending: (adoptionId) => {
-      if (onGroups()) return false;
+      const m = mode();
+      if (m === null) return true;
+      if (usesSessionGroups(m)) return false;
       const p = read().pending;
       return Boolean(p?.targets.some((x) => x.adoption_id === adoptionId) && !p.stuck_at);
     },
@@ -804,7 +826,12 @@ export function createActivation({
     // enqueue was refused, no session could be asked for, so the message is not held.
     // On zylos-core 1.x see createGroupActivation: resolves to null or {until, group}; conversationId names the DM.
     async welcome(adoptionId, opts = {}) {
-      if (onGroups()) return groups.welcome(adoptionId, opts);
+      const m = mode();
+      if (m === null) {
+        logger.info(`activation: zylos session mode unreadable; the starter message of adoption ${adoptionId} is not held`);
+        return null;
+      }
+      if (usesSessionGroups(m)) return groups.welcome(adoptionId, opts);
       const has = (p) => Boolean(p?.targets.some((x) => x.adoption_id === adoptionId));
       const p = read().pending;
       if (!has(p)) return null;
@@ -863,4 +890,5 @@ export function createActivation({
     holdTick: () => groups.holdTick(),
     settled: () => groups.settled(),
   };
+  return api;
 }

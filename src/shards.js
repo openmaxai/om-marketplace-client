@@ -81,22 +81,26 @@ export function hookFile(zylosDir) {
 
 export const agyHookFile = (home = process.env.HOME || os.homedir()) => path.join(home, '.gemini', 'config', 'hooks.json');
 
-// Set once a session group was seen running agy; its hook file is checked from then on.
-let agySeen = false;
-export function noteRuntimes(runtimes) {
-  if (runtimes.includes('agy')) agySeen = true;
+// Per zylos instance: true while the latest running-groups list showed a group running agy. A complete list without one
+// clears it; a partial list can only set it.
+const agyRunning = new Map();
+export function noteRuntimes(zylosDir, runtimes, { complete = true } = {}) {
+  const key = path.resolve(zylosDir);
+  if (runtimes.includes('agy')) agyRunning.set(key, true);
+  else if (complete) agyRunning.delete(key);
 }
+export const agyNoted = (zylosDir) => agyRunning.get(path.resolve(zylosDir)) === true;
 
 function instanceRuntime(zylosDir) {
   try { return JSON.parse(fs.readFileSync(path.join(zylosDir, '.zylos', 'config.json'), 'utf8')).runtime ?? null; } catch { return null; }
 }
 
 // The hook files the slot hooks must be in: on zylos-core 1.x the hook sync writes both the Claude and the Codex file,
-// and the agy file is needed once any group runs agy; otherwise the file of the active runtime.
+// and the agy file is needed while a group runs agy; otherwise the file of the active runtime.
 export function hookFiles(zylosDir, { home } = {}) {
   if (!usesSessionGroups(sessionMode(zylosDir))) return [hookFile(zylosDir)];
   const files = [path.join(zylosDir, '.claude', 'settings.json'), path.join(zylosDir, '.codex', 'hooks.json')];
-  if (agySeen || instanceRuntime(zylosDir) === 'agy') files.push(agyHookFile(home));
+  if (agyNoted(zylosDir) || instanceRuntime(zylosDir) === 'agy') files.push(agyHookFile(home));
   return files;
 }
 

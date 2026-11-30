@@ -326,6 +326,22 @@ test('1.x: an uninstall that unslots nothing restarts nothing', async (t) => {
   assert.deepEqual(restarts, []);
 });
 
+test('a write while the session mode cannot be read waits: nothing lands, no control queue request; it lands once the mode is read', async (t) => {
+  const f = await flow(t, { sessionMode: 'multi' });
+  const cfg = path.join(f.zylosDir, '.zylos', 'config.json');
+  const good = fs.readFileSync(cfg, 'utf8');
+  fs.writeFileSync(cfg, '{"session_mode": ');
+  await f.order('write_template');
+  assert.equal(await f.templates.runNext(), 'deferred');
+  assert.equal(await f.templates.runNext(), 'deferred');
+  assert.deepEqual(f.writeResults(), []);
+  assert.deepEqual(f.controls(), []);
+  assert.equal(f.state.read('template_hooks', null), null);
+  fs.writeFileSync(cfg, good);
+  assert.equal(await f.templates.runNext(), 'succeeded');
+  assert.deepEqual(f.controls(), []);
+});
+
 test('1.x: with the slot hooks missing from a hook file the write is reported as inject_unavailable with an alert, never held', async (t) => {
   const f = await flow(t, { sessionMode: 'multi' });
   fs.rmSync(path.join(f.zylosDir, '.codex', 'hooks.json'));

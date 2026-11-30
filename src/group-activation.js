@@ -2,19 +2,23 @@ import { isCanonicalUuid, isSha256Hex } from './ids.js';
 import { enqueueUrgent } from './reconcile.js';
 import { credentialUnavailable, requestBlocker } from './dashboard.js';
 import { readGroupMarker, readGroupMarkers } from './shard-emitter.js';
-import { noteRuntimes } from './shards.js';
+import { agyNoted, noteRuntimes } from './shards.js';
 
 // Template activation on zylos-core 1.x. Every session start loads the current templates, so writing the template is
 // the only step that must succeed; the rest is best effort. A template write (hire or update), or a removal that took a
 // template out of its slot, is one write event at time T: each session group that was running before T (its marker is older than T, or missing) is restarted through
 // the Dashboard once it is idle, at most once per event. Events, their target groups and the restarts made are kept
 // in memory only. A starter message whose DM group is running waits for that group's marker to show the template,
-// CONFIRM_WAIT_MS at most.
+// CONFIRM_WAIT_MS at most. The template loop never waits for a restart: a starter message waits WELCOME_LIST_WAIT_MS at
+// most for the running groups to be listed, and is held when they are not listed by then.
 
 export const CONFIRM_WAIT_MS = 5 * 60 * 1000;
 // How often a held starter message looks at its group's marker, and how often its group is checked for a restart.
 export const WELCOME_POLL_MS = 2000;
 export const DM_RESTART_CHECK_MS = 5000;
+export const WELCOME_LIST_WAIT_MS = 5000;
+// A partial running-groups list is read again at each tick for this long after the event.
+export const RELIST_MS = CONFIRM_WAIT_MS;
 // A held starter message whose job is gone is forgotten this long after its hold ended.
 const HOLD_FORGET_MS = 60 * 1000;
 // Alerts are logged as a warning at most once per this period per type.
@@ -43,11 +47,12 @@ export function createDailyAlerts({ state, logger, now = Date.now }) {
 
 // credential: the Dashboard credential alert (createCredentialAlert); mode(): the zylos session mode.
 export function createGroupActivation({
-  state, dataDir, logger, dashboard, mode, credential, flush = async () => null, now = Date.now,
+  state, dataDir, zylosDir, logger, dashboard, mode, credential, flush = async () => null, now = Date.now,
 }) {
   const alerts = createDailyAlerts({ state, logger, now });
   let events = [];
-  // Group -> when this component's last restart of it was accepted; dropped once a session started after it.
+  // Group -> when this component's last accepted restart of it was sent; dropped once a session started after it, or
+  // CONFIRM_WAIT_MS after it was sent (the restart is then taken as not having happened).
   const accepted = new Map();
   // Groups being checked or restarted now, so two events never restart one group together.
   const inflight = new Set();
@@ -80,7 +85,7 @@ export function createGroupActivation({
       if (m && m.at >= ev.at) return drop(ev, id, 'renewed');
       const acc = accepted.get(id);
       if (acc !== undefined) {
-        if (!m || m.at <= acc) return drop(ev, id, 'restart_pending');
+        if ((!m || m.at <= acc) && now() - acc < CONFIRM_WAIT_MS) return drop(ev, id, 'restart_pending');
         accepted.delete(id);
       }
       let g;
@@ -97,12 +102,21 @@ export function createGroupActivation({
         return undefined;
       }
       ev.targets.delete(id);
-      const res = await dashboard.restart(id, { runId: g.runId, sessionId: g.sessionId });
-      ev.outcomes.set(id, res.outcome);
       const subj = `group ${id} for the ${what(ev)}`;
       const next = ev.removed ? 'its next session no longer has the template' : 'its next session loads the template';
+      const sentAt = now();
+      let res;
+      try {
+        res = await dashboard.restart(id, { runId: g.runId, sessionId: g.sessionId });
+      } catch (err) {
+        if (credentialUnavailable(err)) throw err;
+        ev.outcomes.set(id, 'failed');
+        logger.warn(`activation: restart of ${subj} failed (${err.message}); not tried again, ${next}`);
+        return undefined;
+      }
+      ev.outcomes.set(id, res.outcome);
       if (res.outcome === 'accepted') {
-        accepted.set(id, now());
+        accepted.set(id, sentAt);
         logger.info(`activation: restart of ${subj} accepted${res.requestId ? ` (request ${res.requestId})` : ''}`);
       } else if (res.outcome === 'already_stopped') {
         logger.info(`activation: ${subj} had already stopped; ${next}`);
@@ -130,37 +144,79 @@ export function createGroupActivation({
     }
   }
 
-  // Lists the running groups and takes those whose session started before the write as targets.
-  async function list(ev) {
+  // Takes a running group as a target when its session started before the write and it was not handled yet.
+  function consider(ev, id) {
+    ev.running.add(id);
+    const m = readGroupMarker(dataDir, id);
+    if ((!m || m.at < ev.at) && !ev.outcomes.has(id)) ev.targets.set(id, true);
+  }
+
+  // Lists the running groups and takes those whose session started before the write as targets. A partial list
+  // (listKnown false) is read again at the next ticks, RELIST_MS at most; a failure to read it again is not a
+  // degradation unless the Dashboard cannot be used.
+  async function list(ev, again = false) {
     if (!dashboard) {
       ev.listedAll = true;
       ev.degraded = true;
       return;
     }
     let groups;
+    let listKnown;
     try {
-      ({ groups } = await dashboard.runningGroups());
+      ({ groups, listKnown } = await dashboard.runningGroups());
       credential.available();
     } catch (err) {
+      if (again && !credentialUnavailable(err)) {
+        logger.debug(`activation: running session groups not listed again for the ${what(ev)} (${err.message})`);
+        return;
+      }
       ev.listedAll = true;
       degrade(ev, err);
       return;
     }
-    noteRuntimes(groups.map((g) => g.runtime).filter(Boolean));
-    for (const g of groups) {
-      if (!g.id) continue;
-      ev.running.add(g.id);
-      const m = readGroupMarker(dataDir, g.id);
-      if (!m || m.at < ev.at) ev.targets.set(g.id, true);
+    noteRuntimes(zylosDir, groups.map((g) => g.runtime).filter(Boolean), { complete: listKnown !== false });
+    for (const g of groups) if (g.id) consider(ev, g.id);
+    ev.listedAll = listKnown !== false;
+    if (!ev.listedAll && now() - ev.startedAt >= RELIST_MS) {
+      ev.listedAll = true;
+      logger.info(`activation: running session groups of the ${what(ev)} still listed only in part; not listed again`);
     }
-    ev.listedAll = true;
-    logger.info(`activation: template ${what(ev)}: ${ev.targets.size} of ${ev.running.size} running session group(s) to restart once idle`);
+    if (!again || ev.listedAll) {
+      logger.info(`activation: template ${what(ev)}: ${ev.targets.size} of ${ev.running.size} running session group(s) to restart once idle`
+        + `${ev.listedAll ? '' : ' (partial list; read again later)'}`);
+    }
+  }
+
+  // Whether the DM group of a held starter message runs: when the list is partial and does not name it, its detail
+  // is read. Unknown counts as running.
+  async function dmRunning(ev, group) {
+    if (ev.running.has(group)) return true;
+    if (ev.listedAll) return false;
+    try {
+      const g = await dashboard.group(group);
+      if (g.presence === 'not_running') return false;
+      consider(ev, group);
+      return true;
+    } catch (err) {
+      return err.kind !== 'not_found';
+    }
   }
 
   function confirmedIn(group, ev) {
     const m = readGroupMarker(dataDir, group);
-    return Boolean(m && m.at > ev.at && m.at > (accepted.get(group) ?? -Infinity)
-      && m.items.some((i) => i.adoption_id === ev.adoptionId && i.rendered_sha256 === ev.sha));
+    return Boolean(m && m.at > ev.at && m.items.some((i) => i.adoption_id === ev.adoptionId && i.rendered_sha256 === ev.sha));
+  }
+
+  // While a session group was last seen running agy, the running groups are listed at each tick so its hook file stops
+  // being required once no agy group runs.
+  async function refreshRuntimes() {
+    if (!dashboard || !agyNoted(zylosDir)) return;
+    try {
+      const { groups, listKnown } = await dashboard.runningGroups();
+      noteRuntimes(zylosDir, groups.map((g) => g.runtime).filter(Boolean), { complete: listKnown !== false });
+    } catch (err) {
+      logger.debug(`activation: session group runtimes not read (${err.message})`);
+    }
   }
 
   const queue = (entries) => {
@@ -196,10 +252,12 @@ export function createGroupActivation({
   }
 
   function start(fields) {
-    const ev = { ...fields, targets: new Map(), outcomes: new Map(), running: new Set(), degraded: false, listedAll: false };
+    const ev = {
+      ...fields, targets: new Map(), outcomes: new Map(), running: new Set(), degraded: false, listedAll: false, listDone: false, startedAt: now(),
+    };
     events.push(ev);
     if (events.length > MAX_EVENTS) events = events.slice(-MAX_EVENTS);
-    ev.listed = list(ev).catch((err) => { ev.listedAll = true; degrade(ev, err); });
+    ev.listed = list(ev).catch((err) => { ev.listedAll = true; degrade(ev, err); }).finally(() => { ev.listDone = true; });
     ev.done = ev.listed.then(() => checkTargets(ev)).catch((err) => logger.warn(`activation: write event (${what(ev)}) failed (${err.message})`));
   }
 
@@ -223,12 +281,18 @@ export function createGroupActivation({
     },
 
     // For the starter message of a just written adoption: null to send it now (its DM group is not running, already
-    // shows the template, cannot be named, or the Dashboard cannot be used), else {until, group} to hold it.
+    // shows the template, cannot be named, or the Dashboard cannot be used), else {until, group} to hold it. Waits
+    // WELCOME_LIST_WAIT_MS at most for the running groups to be listed, never for a restart (the event makes it).
     async welcome(adoptionId, { conversationId = null } = {}) {
       const ev = events.findLast((e) => e.adoptionId === adoptionId && !e.removed);
       if (!ev) return null;
-      await ev.listed;
-      if (ev.degraded) {
+      let timer;
+      const listed = await Promise.race([
+        ev.listed.then(() => true),
+        new Promise((resolve) => { timer = setTimeout(resolve, WELCOME_LIST_WAIT_MS, false); timer.unref?.(); }),
+      ]);
+      clearTimeout(timer);
+      if (listed && ev.degraded) {
         logger.info(`activation: starter message of ${tag(ev)} sent at once: session groups cannot be restarted`);
         return null;
       }
@@ -237,16 +301,17 @@ export function createGroupActivation({
         alerts.raise(WELCOME_ALERT, `starter message of ${tag(ev)} sent before its template was confirmed (dm_unresolved)`);
         return null;
       }
-      if (!ev.running.has(group) || confirmedIn(group, ev)) return null;
-      const hold = { group, ev, deadline: now() + CONFIRM_WAIT_MS, checkedAt: now() };
+      if (confirmedIn(group, ev) || (listed && !(await dmRunning(ev, group)))) return null;
+      const hold = { group, ev, deadline: now() + CONFIRM_WAIT_MS, checkedAt: now(), running: listed ? true : null };
       holds.set(adoptionId, hold);
-      logger.info(`activation: starter message of ${tag(ev)} waits until group ${group} has the template`);
-      await checkTargets(ev, group);
+      logger.info(`activation: starter message of ${tag(ev)} waits until group ${group} has the template`
+        + `${listed ? '' : ' (running session groups not listed yet)'}`);
       return { until: hold.deadline, group };
     },
 
     // The state of a held starter message: 'held', 'confirmed' (its group shows the template), 'degraded' (no restart
-    // can come), 'expired' (CONFIRM_WAIT_MS passed) or 'lost' (not held by this process: the component restarted).
+    // can come), 'not_running' (its group was found not running once listed), 'expired' (CONFIRM_WAIT_MS passed) or
+    // 'lost' (not held by this process: the component restarted).
     welcomeHold(adoptionId) {
       const h = holds.get(adoptionId);
       if (!h) return 'lost';
@@ -257,6 +322,10 @@ export function createGroupActivation({
       if (h.ev.degraded) {
         holds.delete(adoptionId);
         return 'degraded';
+      }
+      if (h.running === false) {
+        holds.delete(adoptionId);
+        return 'not_running';
       }
       if (now() < h.deadline) return 'held';
       holds.delete(adoptionId);
@@ -276,7 +345,15 @@ export function createGroupActivation({
           holds.delete(id);
           continue;
         }
-        if (h.ev.degraded || !h.ev.targets.has(h.group) || now() - h.checkedAt < DM_RESTART_CHECK_MS) continue;
+        if (h.ev.degraded || !h.ev.listDone) continue;
+        if (h.running === null) {
+          try {
+            h.running = await dmRunning(h.ev, h.group);
+          } catch (err) {
+            logger.debug(`activation: DM group ${h.group} not looked up (${err.message})`);
+          }
+        }
+        if (!h.ev.targets.has(h.group) || now() - h.checkedAt < DM_RESTART_CHECK_MS) continue;
         h.checkedAt = now();
         try {
           await checkTargets(h.ev, h.group);
@@ -288,9 +365,11 @@ export function createGroupActivation({
 
     // Every ACTIVATION_CHECK_MS: the targets still waiting are checked again, and the markers reported.
     async tick() {
+      await refreshRuntimes();
       for (const ev of [...events]) {
         try {
           await ev.listed;
+          if (!ev.listedAll && !ev.degraded) await list(ev, true);
           await checkTargets(ev);
         } catch (err) {
           logger.warn(`activation: write event (${what(ev)}) not checked (${err.message})`);

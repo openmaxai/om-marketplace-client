@@ -8,7 +8,7 @@ import { tmpHome } from './helpers.js';
 import { ACTIVATION_CHECK_MS, createActivation } from '../src/activation.js';
 import { CREDENTIAL_ALERT, DashboardError } from '../src/dashboard.js';
 import {
-  ALERT_PUSH_MS, CONFIRM_WAIT_MS, DM_RESTART_CHECK_MS, WELCOME_ALERT, createDailyAlerts, dmGroupId,
+  ALERT_PUSH_MS, CONFIRM_WAIT_MS, DM_RESTART_CHECK_MS, RELIST_MS, WELCOME_ALERT, WELCOME_LIST_WAIT_MS, createDailyAlerts, dmGroupId,
 } from '../src/group-activation.js';
 import { createReconciler } from '../src/reconcile.js';
 import { GROUP_MARKER_DIR, groupMarkerFile } from '../src/shard-emitter.js';
@@ -33,14 +33,22 @@ function fakeDashboard() {
     calls,
     failure: null,
     restartFailure: null,
+    listKnown: true,
+    // Group ids left out of the running list (a partial list when listKnown is false).
+    hidden: new Set(),
+    listGate: null,
     answer: () => ({ outcome: 'accepted', reason: null, requestId: 'req-1' }),
     onRestart: () => {},
     restarts: () => calls.filter((c) => c[0] === 'restart'),
     async check() { if (d.failure) throw d.failure; },
     async runningGroups() {
       calls.push(['list']);
+      if (d.listGate) await d.listGate;
       if (d.failure) throw d.failure;
-      return { groups: [...groups.values()].filter((g) => g.presence !== 'not_running').map((g) => ({ ...g, runId: null, sessionId: null })), listKnown: true };
+      return {
+        groups: [...groups.values()].filter((g) => g.presence !== 'not_running' && !d.hidden.has(g.id)).map((g) => ({ ...g, runId: null, sessionId: null })),
+        listKnown: d.listKnown,
+      };
     },
     async group(id) {
       calls.push(['group', id]);
@@ -193,6 +201,119 @@ test('two writes before the restarted session starts restart the group once; a s
   f.advance(10_000);
   await f.write(a, A1, S1);
   assert.deepEqual(f.restarted(), [OTHER, OTHER], 'a session started after the restart: the next write restarts it again');
+});
+
+test('the restart time is taken before the request: a session marker written before the answer confirms the starter message', async (t) => {
+  const f = await harness(t);
+  f.dash.groups.set(DM, idle(DM, { stateKind: 'working' }));
+  const a = f.make();
+  await f.write(a);
+  assert.ok(await a.welcome(A1, { conversationId: 'cv-1' }));
+  f.dash.groups.set(DM, idle(DM));
+  // The new session writes its marker while the restart request is still being answered.
+  f.dash.onRestart = () => { f.advance(1); f.marker(DM, [[A1, S1]]); f.advance(1000); };
+  f.advance(DM_RESTART_CHECK_MS);
+  await a.holdTick();
+  assert.deepEqual(f.restarted(), [DM]);
+  assert.equal(a.welcomeHold(A1), 'confirmed');
+  assert.equal(f.alerts()[WELCOME_ALERT], undefined);
+  f.dash.onRestart = () => {};
+  f.advance(10_000);
+  await f.write(a, A2, S2);
+  assert.deepEqual(f.restarted(), [DM, DM], 'the session after the restart is seen: a later write restarts the group again');
+});
+
+test('an accepted restart that brings no session stops counting as pending after CONFIRM_WAIT_MS', async (t) => {
+  const f = await harness(t);
+  f.dash.groups.set(OTHER, idle(OTHER));
+  const a = f.make();
+  await f.write(a);
+  assert.deepEqual(f.restarted(), [OTHER]);
+  f.advance(CONFIRM_WAIT_MS - 1000);
+  await f.write(a, A2, S2);
+  assert.deepEqual(f.restarted(), [OTHER], 'still pending');
+  f.advance(1000);
+  await f.write(a, A1, S2);
+  assert.deepEqual(f.restarted(), [OTHER, OTHER], 'expired: the next write restarts it again');
+});
+
+test('a restart request that fails is given up and logged as such', async (t) => {
+  const f = await harness(t);
+  f.dash.groups.set(OTHER, idle(OTHER));
+  f.dash.restartFailure = new DashboardError('dashboard POST: HTTP 400', { kind: 'invalid', status: 400 });
+  const a = f.make();
+  await f.write(a);
+  f.dash.restartFailure = null;
+  for (let i = 0; i < 2; i++) {
+    f.advance(ACTIVATION_CHECK_MS);
+    await a.tick();
+  }
+  assert.deepEqual(f.restarted(), [OTHER]);
+  const log = f.lines.join('\n');
+  assert.match(log, new RegExp(`restart of group ${OTHER} .*failed \\(dashboard POST: HTTP 400\\); not tried again`));
+  assert.doesNotMatch(log, /checked again later/);
+});
+
+test('a partial running list is read again at the next ticks, RELIST_MS at most; groups found later are targets too', async (t) => {
+  const f = await harness(t);
+  f.dash.groups.set(OTHER, idle(OTHER));
+  f.dash.groups.set('telegram:late', idle('telegram:late'));
+  f.dash.hidden.add('telegram:late');
+  f.dash.listKnown = false;
+  const a = f.make();
+  await f.write(a);
+  assert.deepEqual(f.restarted(), [OTHER]);
+  f.dash.hidden.clear();
+  f.advance(ACTIVATION_CHECK_MS);
+  await a.tick();
+  assert.deepEqual(f.restarted(), [OTHER, 'telegram:late'], 'restarted once, the first group not again');
+  const lists = () => f.dash.calls.filter((c) => c[0] === 'list').length;
+  f.advance(RELIST_MS);
+  await a.tick();
+  const n = lists();
+  f.advance(ACTIVATION_CHECK_MS);
+  await a.tick();
+  assert.equal(lists(), n, 'not listed again after RELIST_MS');
+});
+
+test('starter message: a DM group missing from a partial list is looked up by its detail', async (t) => {
+  const f = await harness(t);
+  f.dash.groups.set(DM, idle(DM, { stateKind: 'working' }));
+  f.dash.hidden.add(DM);
+  f.dash.listKnown = false;
+  const a = f.make();
+  await f.write(a);
+  assert.deepEqual(await a.welcome(A1, { conversationId: 'cv-1' }), { until: f.clock.t + CONFIRM_WAIT_MS, group: DM });
+  f.dash.groups.set(DM, idle(DM));
+  f.advance(DM_RESTART_CHECK_MS);
+  await a.holdTick();
+  assert.deepEqual(f.restarted(), [DM]);
+  const g = await harness(t);
+  g.dash.listKnown = false;
+  const b = g.make();
+  await g.write(b);
+  assert.equal(await b.welcome(A1, { conversationId: 'cv-1' }), null, 'not found: sent at once');
+});
+
+test('starter message: the template loop waits WELCOME_LIST_WAIT_MS at most for the list; the message is held and released once its group is not running', async (t) => {
+  const f = await harness(t);
+  let open;
+  f.dash.listGate = new Promise((resolve) => { open = resolve; });
+  const a = f.make();
+  f.adopt(A1, S1);
+  a.recordWrite({ adoptionId: A1, renderedSha: S1, at: new Date(f.clock.t).toISOString() });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const w = a.welcome(A1, { conversationId: 'cv-1' });
+  t.mock.timers.tick(WELCOME_LIST_WAIT_MS);
+  const hold = await w;
+  t.mock.timers.reset();
+  assert.equal(hold.group, DM);
+  assert.equal(a.welcomeHold(A1), 'held');
+  open();
+  await a.settled();
+  await a.holdTick();
+  assert.equal(a.welcomeHold(A1), 'not_running');
+  assert.equal(f.alerts()[WELCOME_ALERT], undefined);
 });
 
 test('a removal that unslotted a template is a write event: each running group whose session predates it is restarted once', async (t) => {
