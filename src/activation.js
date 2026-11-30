@@ -7,10 +7,12 @@ import { readMarker } from './shard-emitter.js';
 import { declarationsInPlace, declarationsReady, readSlots, writeSlots } from './shards.js';
 import { createCredentialAlert, credentialUnavailable } from './dashboard.js';
 import { sessionMode, usesSessionGroups } from './zylos-mode.js';
+import { createGroupActivation } from './group-activation.js';
 
 // Template content reaches the Agent only through the session-start shards, so a written template takes effect when a
 // session next starts. The client asks for a new session itself once the Agent is idle, confirms from the shard
 // marker (injected.json) that the session was given the template, and reports template_activated to the market.
+// On zylos-core 1.x (a session mode is set) all of this is left to group-activation.js instead.
 
 export const ACTIVATION_CHECK_MS = 30 * 1000;
 // The runtime status must show this much idle time, in two consecutive samples.
@@ -172,7 +174,8 @@ const isList = Array.isArray;
 // when it could not be enqueued, missing_at when a session started after it and the hooks were still missing. It ends
 // once the hooks are present or at until.
 // im: the openmax IM (available(), openTurn()); flush(): sends the urgent reconcile queue; control: the control queue;
-// mode(): the zylos session mode (sessionMode); dashboard: the Dashboard client used on zylos-core 1.x.
+// mode(): the zylos session mode (sessionMode); dashboard: the Dashboard client used on zylos-core 1.x
+// (createGroupActivation).
 export function createActivation({
   state, dataDir, zylosDir, logger, im = null, flush = async () => null, now = Date.now,
   statusFile = defaultStatusFile(zylosDir), control = createControl(zylosDir), mode = () => sessionMode(zylosDir), dashboard = null,
@@ -205,6 +208,8 @@ export function createActivation({
     return d;
   });
   const credential = createCredentialAlert({ state, logger, now });
+  const groups = createGroupActivation({ state, dataDir, logger, dashboard, mode, credential, flush, now });
+  const onGroups = () => usesSessionGroups(mode());
   let sampledAt = null;
   let turnWarned = false;
   let imWarned = false;
@@ -657,7 +662,10 @@ export function createActivation({
       logger.debug('activation: zylos session mode unreadable; check skipped');
       return 'mode_unreadable';
     }
-    if (usesSessionGroups(m)) await checkDashboard();
+    if (usesSessionGroups(m)) {
+      await checkDashboard();
+      return groups.tick();
+    }
     try {
       await hooksStep(onHooksReady);
     } catch (err) {
@@ -729,6 +737,7 @@ export function createActivation({
     // it is reported as activated at once. userInitiated: the user ordered the write (the record then takes the quick
     // requests on update_requests).
     recordWrite({ adoptionId, renderedSha, at, userInitiated = false }) {
+      if (onGroups()) return groups.recordWrite({ adoptionId, renderedSha, at });
       if (!validTarget({ adoption_id: adoptionId, rendered_sha256: renderedSha })) return 'invalid';
       const p = read().pending;
       const waiting = p?.targets.some((x) => x.adoption_id === adoptionId) || p?.removed.includes(adoptionId);
@@ -752,7 +761,7 @@ export function createActivation({
     },
     // A template uninstall that took the adoption out of its slot: it must be gone from the next session.
     recordRemove({ adoptionId, at }) {
-      if (!isCanonicalUuid(adoptionId)) return;
+      if (!isCanonicalUuid(adoptionId) || onGroups()) return;
       merge(adoptionId, at, (q) => {
         if (q.removed.includes(adoptionId) && Date.parse(at) <= Date.parse(q.written_at)) return;
         q.targets = q.targets.filter((x) => x.adoption_id !== adoptionId);
@@ -780,6 +789,7 @@ export function createActivation({
     },
     // True while a write of the adoption waits for a session that is still being asked for (not stuck).
     isPending: (adoptionId) => {
+      if (onGroups()) return false;
       const p = read().pending;
       return Boolean(p?.targets.some((x) => x.adoption_id === adoptionId) && !p.stuck_at);
     },
@@ -791,7 +801,9 @@ export function createActivation({
     // DAILY_WELCOME_REQUESTS reached), or a joined request brings no session within CONFIRM_WAIT_MS, the check asks for
     // the session once the Agent is idle and a rule allows it. When the runtime or turn state cannot be read, or the
     // enqueue was refused, no session could be asked for, so the message is not held.
-    async welcome(adoptionId) {
+    // On zylos-core 1.x see createGroupActivation: resolves to null or {until, group}; conversationId names the DM.
+    async welcome(adoptionId, opts = {}) {
+      if (onGroups()) return groups.welcome(adoptionId, opts);
       const has = (p) => Boolean(p?.targets.some((x) => x.adoption_id === adoptionId));
       const p = read().pending;
       if (!has(p)) return null;
@@ -843,5 +855,11 @@ export function createActivation({
     },
     // Runs every ACTIVATION_CHECK_MS: confirms from the marker, or asks for a new session once the Agent is idle.
     tick,
+    // The 1.x session mode, or null on the legacy path.
+    groupMode: () => { const m = mode(); return usesSessionGroups(m) ? m : null; },
+    welcomeHold: (adoptionId) => groups.welcomeHold(adoptionId),
+    holding: () => groups.holding(),
+    holdTick: () => groups.holdTick(),
+    settled: () => groups.settled(),
   };
 }
