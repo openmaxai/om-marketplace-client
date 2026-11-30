@@ -9,7 +9,6 @@ import { MIN_CORE_VERSION, apiKeyScript, compareVersions, coreVersion, provision
 
 const OLD = 'zylos_ak_OLDKEY0000000000abcdef'; // gitleaks:allow (fake test fixture)
 const GEN = 'zylos_ak_GENKEY1111111111abcdef'; // gitleaks:allow (fake test fixture)
-const ROT = 'zylos_ak_ROTKEY2222222222abcdef'; // gitleaks:allow (fake test fixture)
 
 function setup({ sessionMode = 'multi', script = true } = {}) {
   const zylosDir = tmpHome();
@@ -23,31 +22,35 @@ function setup({ sessionMode = 'multi', script = true } = {}) {
   return { zylosDir, dataDir };
 }
 
-// A fake command runner: `zylos --version` answers version; api-key.js answers per `keys` (generate, rotate, revoke).
-function runner({ version = '1.0.0-beta.20', generate = 'ok', rotate = 'ok', revoke = 'ok' } = {}) {
+// A fake command runner: `zylos --version` answers version; api-key.js generate fails while the name is taken (taken),
+// revoke frees it unless revoke is 'fail'; generate 'fail' always fails. Never rotates.
+function runner({ version = '1.0.0-beta.20', generate = 'ok', taken = false, revoke = 'ok' } = {}) {
   const calls = [];
+  let inUse = taken;
   const run = (file, args) => {
     calls.push([path.basename(file), ...args.map((a) => (a.endsWith('api-key.js') ? 'api-key.js' : a))]);
     if (file === 'zylos') return version === null ? { status: null, stdout: '', stderr: '' } : { status: 0, stdout: `${version}\n`, stderr: '' };
     const cmd = args[1];
     if (cmd === 'generate') {
-      return generate === 'ok'
-        ? { status: 0, stdout: `API key created: ${KEY_NAME} (scope: ${KEY_SCOPE})\nKey: ${GEN}\nStore this key securely.\n`, stderr: '' }
-        : { status: 1, stdout: '', stderr: `An active API key named "${KEY_NAME}" already exists. Revoke it first, or use rotate.\n` };
+      if (generate === 'fail') return { status: 1, stdout: '', stderr: 'Database not found\n' };
+      if (inUse) return { status: 1, stdout: '', stderr: `An active API key named "${KEY_NAME}" already exists. Revoke it first, or use rotate.\n` };
+      inUse = true;
+      return { status: 0, stdout: `API key created: ${KEY_NAME} (scope: ${args[3]})\nKey: ${GEN}\nStore this key securely.\n`, stderr: '' };
     }
-    if (cmd === 'rotate') {
-      return rotate === 'ok'
-        ? { status: 0, stdout: `API key rotated: ${KEY_NAME} (scope: ${KEY_SCOPE})\nNew key: ${ROT}\n`, stderr: '' }
-        : { status: 1, stdout: '', stderr: `No active API key found: "${KEY_NAME}"\n` };
+    if (cmd === 'revoke') {
+      if (revoke !== 'ok') return { status: 1, stdout: '', stderr: 'Database not found\n' };
+      const had = inUse;
+      inUse = false;
+      return had ? { status: 0, stdout: `API key revoked: ${KEY_NAME}\n`, stderr: '' } : { status: 1, stdout: '', stderr: `No active API key found: "${KEY_NAME}"\n` };
     }
-    if (cmd === 'revoke') return revoke === 'ok' ? { status: 0, stdout: `API key revoked: ${KEY_NAME}\n`, stderr: '' } : { status: 1, stdout: '', stderr: 'Database not found\n' };
     return { status: 1, stdout: '', stderr: 'unknown' };
   };
   return { run, calls };
 }
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const accepting = async () => json(200, { ok: true, token: 'zylos_st_TESTTOKEN00000001', ttl_seconds: 86400 });
+const accepting = async () => json(200, { ok: true, token: 'zylos_st_TESTTOKEN00000001', ttl_seconds: 86400, scope: 'groups.control,groups.read' });
+const readOnly = async () => json(200, { ok: true, token: 'zylos_st_TESTTOKEN00000001', ttl_seconds: 86400, scope: 'groups.read' });
 const refusing = async () => json(401, { ok: false, error: { code: 'invalid_api_key', message: 'x' } });
 const unreachable = async () => { throw new TypeError('fetch failed'); };
 
@@ -72,44 +75,52 @@ test('versions compare by semver precedence, prereleases included', () => {
   assert.equal(coreVersion({ run: () => ({ status: 1, stdout: '1.0.0' }) }), null);
 });
 
-test('on 1.x with no stored key, a groups.read key is generated and stored 0600; its output is never logged', async () => {
+test('on 1.x with no stored key, a groups.read,groups.control key is generated and stored 0600; its output is never logged', async () => {
   const s = setup();
   const f = runner();
   const { r, out } = await provision(s, f);
   assert.equal(r, 'generated');
+  assert.equal(KEY_SCOPE, 'groups.read,groups.control');
   assert.deepEqual(f.calls, [['zylos', '--version'], [path.basename(process.execPath), 'api-key.js', 'generate', KEY_NAME, KEY_SCOPE]]);
   assert.equal(readKey(s.dataDir).key, GEN);
+  assert.equal(readKey(s.dataDir).scope, KEY_SCOPE);
   assert.equal(mode(keyFile(s.dataDir)), 0o600);
   assert.equal(mode(s.dataDir), 0o700);
   assert.ok(out.every((l) => !l.includes('zylos_ak_')), out.join('\n'));
 });
 
-test('a name already taken with no stored key is rotated', async () => {
+test('a name already taken with no stored key is revoked and generated again, never rotated', async () => {
   const s = setup();
-  const f = runner({ generate: 'taken' });
-  assert.equal((await provision(s, f)).r, 'rotated');
-  assert.deepEqual(f.calls.map((c) => c[2]), [undefined, 'generate', 'rotate']);
-  assert.equal(readKey(s.dataDir).key, ROT);
+  const f = runner({ taken: true });
+  assert.equal((await provision(s, f)).r, 'replaced');
+  assert.deepEqual(f.calls.map((c) => c[2]), [undefined, 'generate', 'revoke', 'generate']);
+  assert.equal(readKey(s.dataDir).key, GEN);
 });
 
-test('a stored key the Dashboard accepts, or cannot check, is kept', async () => {
-  for (const fetchImpl of [accepting, unreachable]) {
+test('a stored key the Dashboard accepts with both permissions, in any order, or cannot check, is kept', async () => {
+  const reordered = async () => json(200, { ok: true, token: 'zylos_st_TESTTOKEN00000001', ttl_seconds: 86400, scope: ' groups.read , groups.control' });
+  for (const fetchImpl of [accepting, reordered, unreachable]) {
     const s = setup();
     writeKey(s.dataDir, OLD);
-    const f = runner();
+    const f = runner({ taken: true });
     assert.equal((await provision(s, { ...f, fetchImpl })).r, 'kept');
     assert.deepEqual(f.calls, [['zylos', '--version']]);
     assert.equal(readKey(s.dataDir).key, OLD);
   }
 });
 
-test('a stored key the Dashboard refuses is replaced', async () => {
-  const s = setup();
-  writeKey(s.dataDir, OLD);
-  const f = runner({ generate: 'taken' });
-  const { r } = await provision(s, { ...f, fetchImpl: refusing });
-  assert.equal(r, 'rotated');
-  assert.equal(readKey(s.dataDir).key, ROT);
+test('a stored key the Dashboard refuses, or one with a narrower scope, is revoked first and generated again', async () => {
+  for (const fetchImpl of [refusing, readOnly]) {
+    const s = setup();
+    writeKey(s.dataDir, OLD);
+    const f = runner({ taken: true });
+    const { r, out } = await provision(s, { ...f, fetchImpl });
+    assert.equal(r, 'replaced');
+    assert.deepEqual(f.calls.map((c) => c[2]), [undefined, 'revoke', 'generate']);
+    assert.ok(f.calls.every((c) => c[2] !== 'rotate'));
+    assert.equal(readKey(s.dataDir).key, GEN);
+    if (fetchImpl === readOnly) assert.match(out.join('\n'), /lacks groups\.read,groups\.control/);
+  }
 });
 
 test('nothing is set up without a session mode, with an unreadable one, or before 1.0.0-beta.18', async () => {
@@ -132,9 +143,9 @@ test('nothing is set up without a session mode, with an unreadable one, or befor
 
 test('a failure to issue the key is reported, never thrown', async () => {
   const s = setup();
-  const { r, out } = await provision(s, runner({ generate: 'taken', rotate: 'missing' }));
+  const { r, out } = await provision(s, runner({ generate: 'fail' }));
   assert.equal(r, 'failed');
-  assert.match(out.join('\n'), /did not issue a key \(No active API key found/);
+  assert.match(out.join('\n'), /did not issue a key \(Database not found/);
   assert.equal(readKey(s.dataDir), null);
   const noScript = setup({ script: false });
   assert.equal((await provision(noScript, runner())).r, 'failed');
@@ -148,7 +159,7 @@ test('uninstall revokes the key and removes the file; a failed revoke does not s
   for (const revoke of ['ok', 'fail']) {
     const s = setup();
     writeKey(s.dataDir, OLD);
-    const f = runner({ revoke });
+    const f = runner({ revoke, taken: true });
     const out = [];
     revokeDashboardKey({ zylosDir: s.zylosDir, dataDir: s.dataDir, run: f.run, log: (l) => out.push(l) });
     assert.deepEqual(f.calls, [[path.basename(process.execPath), 'api-key.js', 'revoke', KEY_NAME]]);

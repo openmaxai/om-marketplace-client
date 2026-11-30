@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { mode, tmpHome } from './helpers.js';
+import { ROOT, mode, tmpHome } from './helpers.js';
 import {
   CREDENTIAL_ALERT, CREDENTIAL_WARN_MS, DASHBOARD_TIMEOUT_MS, DashboardError, EXCHANGE_BACKOFF_MAX_MS, EXCHANGE_BACKOFF_MIN_MS, KEY_NAME, KEY_SCOPE,
   TOKEN_REFRESH_MARGIN_MS, createCredentialAlert, createDashboard, credentialUnavailable, dashboardAddress, dashboardConfigFile, keyFile, observation,
-  readKey, removeKey, requestBlocker, writeKey,
+  readKey, removeKey, requestBlocker, writeKey, RESTART_IDLE_MIN_SECONDS, scopeCovers,
 } from '../src/dashboard.js';
 
 const KEY = 'zylos_ak_TESTKEY0123456789abcdef'; // gitleaks:allow (fake test fixture)
@@ -256,26 +256,100 @@ test('an observation keeps only known values; anything else reads as unknown or 
   assert.deepEqual([g.presence, g.stateKind, g.stale, g.duration, g.flags, g.runId], ['unknown', 'idle', true, null, ['blocked'], null]);
 });
 
-test('request preconditions: a DM group needs only a running group with a run; others also an idle, healthy state', () => {
+test('restart preconditions, the same for every group: running with a run, idle 5 s and not stale, no tool, no flag that holds it', () => {
   const base = observation(GROUP);
   const with_ = (over) => ({ ...base, ...over });
-  assert.equal(requestBlocker(base, { minIdle: 300 }), null);
-  assert.equal(requestBlocker(with_({ presence: 'starting' }), { dm: true }), 'not_running');
-  assert.equal(requestBlocker(with_({ presence: 'not_running' }), { minIdle: 0 }), 'not_running');
-  assert.equal(requestBlocker(with_({ runId: null }), { dm: true }), 'no_run');
-  const busyDm = with_({ stateKind: 'working', duration: 1, tool: 'Bash', flags: ['queued', 'blocked', 'noResponse'], stale: true });
-  assert.equal(requestBlocker(busyDm, { dm: true }), null, 'the control queue waits for idle');
-  assert.equal(requestBlocker(with_({ stale: true }), { minIdle: 300 }), 'unknown');
-  assert.equal(requestBlocker(with_({ stateKind: 'unknown' }), { minIdle: 300 }), 'unknown');
-  assert.equal(requestBlocker(with_({ stateKind: 'working' }), { minIdle: 300 }), 'busy');
-  assert.equal(requestBlocker(with_({ duration: 299 }), { minIdle: 300 }), 'idle_short');
-  assert.equal(requestBlocker(with_({ duration: null }), { minIdle: 30 }), 'idle_short');
-  assert.equal(requestBlocker(with_({ duration: 30 }), { minIdle: 30 }), null);
-  assert.equal(requestBlocker(with_({ tool: 'Bash' }), { minIdle: 300 }), 'tool_running');
-  assert.equal(requestBlocker(with_({ flags: ['blocked'] }), { minIdle: 300 }), 'blocked');
-  assert.equal(requestBlocker(with_({ flags: ['queued'] }), { minIdle: 300 }), 'queued');
-  assert.equal(requestBlocker(with_({ flags: ['noResponse'] }), { minIdle: 300 }), 'no_response');
-  assert.equal(requestBlocker(with_({ flags: ['startFailed', 'unreadable'] }), { minIdle: 300 }), null);
+  assert.equal(RESTART_IDLE_MIN_SECONDS, 5);
+  assert.equal(requestBlocker(base), null);
+  assert.equal(requestBlocker(with_({ presence: 'starting' })), 'not_running');
+  assert.equal(requestBlocker(with_({ presence: 'not_running' })), 'not_running');
+  assert.equal(requestBlocker(with_({ runId: null })), 'no_run');
+  assert.equal(requestBlocker(with_({ stale: true })), 'unknown');
+  assert.equal(requestBlocker(with_({ stateKind: 'unknown' })), 'unknown');
+  assert.equal(requestBlocker(with_({ stateKind: 'working' })), 'busy');
+  assert.equal(requestBlocker(with_({ stateKind: 'starting' })), 'busy');
+  assert.equal(requestBlocker(with_({ duration: 4 })), 'idle_short');
+  assert.equal(requestBlocker(with_({ duration: null })), 'idle_short');
+  assert.equal(requestBlocker(with_({ duration: 5 })), null);
+  assert.equal(requestBlocker(with_({ tool: 'Bash' })), 'tool_running');
+  assert.equal(requestBlocker(with_({ flags: ['blocked'] })), 'blocked');
+  assert.equal(requestBlocker(with_({ flags: ['queued'] })), 'queued');
+  assert.equal(requestBlocker(with_({ flags: ['noResponse'] })), 'no_response');
+  assert.equal(requestBlocker(with_({ flags: ['startFailed', 'unreadable'] })), null);
+});
+
+test('the scope is compared as a set; an exchange whose scope lacks groups.control is a refused credential', async () => {
+  assert.equal(scopeCovers('groups.control,groups.read'), true);
+  assert.equal(scopeCovers('groups.read, groups.control,instance.read'), true);
+  assert.equal(scopeCovers('groups.read'), false);
+  assert.equal(scopeCovers('read'), false);
+  assert.equal(scopeCovers(null), false);
+  const narrow = fakeDashboard({ exchange: () => json(200, { ok: true, token: tok(1), ttl_seconds: 86400, scope: 'groups.read' }) });
+  const err = await make(setup(), narrow).check().catch((e) => e);
+  assert.deepEqual([err.kind, err.code], ['credential', 'insufficient_scope']);
+  assert.ok(credentialUnavailable(err));
+});
+
+const RESTART = '/api/groups/openmax%3Adm-c1/actions/restart';
+const restartWith = async (answer) => {
+  const fake = fakeDashboard({ routes: { [RESTART]: answer } });
+  const res = await make(setup(), fake).restart('openmax:dm-c1', { runId: 'run-1', sessionId: 'sess-1' }).catch((e) => e);
+  return { res, posts: fake.calls.filter((c) => c.method === 'POST' && c.url.pathname === RESTART), fake };
+};
+
+test('a restart is posted once with the observed run and session, and its answer mapped to an outcome', async () => {
+  const bodies = [];
+  const { res, posts } = await restartWith((c) => { bodies.push(c); return json(200, { ok: true, requestId: 'r-1', submission: 'accepted' }); });
+  assert.deepEqual(res, { outcome: 'accepted', reason: null, requestId: 'r-1' });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].auth, `Bearer ${tok(1)}`);
+  const cases = [
+    [() => json(200, { ok: false, submission: 'rejected', rejectionCode: 'manual_restart_pending' }), 'rejected', 'manual_restart_pending'],
+    [() => json(409, { ok: false, submission: 'rejected', rejectionCode: 'not_ready', error: { code: 'not_ready' } }), 'rejected', 'not_ready'],
+    [() => json(409, { ok: false, error: { code: 'not_multi', message: 'x' } }), 'rejected', 'not_multi'],
+    [() => json(200, { ok: false, submission: 'not_submitted' }), 'not_submitted', null],
+    [() => json(502, { ok: false, submission: 'unknown', unknown: true, completion: 'unknown' }), 'unknown', null],
+    [() => fail(502, 'RESULT_UNKNOWN'), 'unknown', 'RESULT_UNKNOWN'],
+    [() => json(200, { ok: true }), 'unknown', null],
+    [() => fail(409, 'stale_target'), 'stale_target', 'stale_target'],
+    [() => json(409, { ok: false, submission: 'rejected', rejectionCode: 'identity_unavailable' }), 'identity_unavailable', 'identity_unavailable'],
+    [() => json(200, { ok: false, submission: 'rejected', rejectionCode: 'already_stopped' }), 'already_stopped', 'already_stopped'],
+    [() => fail(404, 'not_found'), 'rejected', 'not_found'],
+  ];
+  for (const [answer, outcome, reason] of cases) {
+    const r = await restartWith(answer);
+    assert.deepEqual([r.res.outcome, r.res.reason], [outcome, reason], JSON.stringify(answer()));
+    assert.equal(r.posts.length, 1, 'never sent twice');
+  }
+});
+
+test('a restart whose outcome is unknown, or whose key is refused, is never sent again', async () => {
+  const slow = (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+  const s = setup();
+  let posts = 0;
+  const fetchImpl = async (url, init) => {
+    if (new URL(url).pathname === '/api/auth/token') return json(200, { ok: true, token: tok(1), ttl_seconds: 86400, scope: KEY_SCOPE });
+    posts += 1;
+    return slow(url, init);
+  };
+  const keep = setInterval(() => {}, 1000);
+  const res = await createDashboard({ zylosDir: s.zylosDir, dataDir: s.dataDir, fetchImpl, timeoutMs: 50 })
+    .restart('origin', { runId: 'run-1' }).finally(() => clearInterval(keep));
+  assert.deepEqual([res.outcome, res.reason, posts], ['unknown', 'TIMEOUT', 1]);
+  for (const [answer, code] of [[() => fail(401, 'invalid_session'), 'invalid_session'], [() => fail(403, 'insufficient_scope'), 'insufficient_scope']]) {
+    const r = await restartWith(answer);
+    assert.ok(r.res instanceof DashboardError);
+    assert.deepEqual([r.res.kind, r.res.code, r.posts.length], ['credential', code, 1]);
+  }
+  const down = await restartWith(() => { throw new TypeError('fetch failed'); });
+  assert.deepEqual([down.res.kind, down.posts.length], ['unreachable', 1]);
+});
+
+test('the client only ever posts restart: no interrupt or chop-chop call in the source', () => {
+  const src = fs.readdirSync(path.join(ROOT, 'src'), { recursive: true })
+    .filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(import.meta.dirname, '..', 'src', f), 'utf8')).join('\n');
+  assert.ok(src.includes('/actions/restart'));
+  assert.doesNotMatch(src, /actions\/interrupt|actions\/chop-chop|chop-chop|['"`]interrupt['"`]/);
 });
 
 test('the credential alert is raised with its fix, logged at most once a day per reason, and cleared once usable', () => {

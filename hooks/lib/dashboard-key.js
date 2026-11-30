@@ -47,23 +47,33 @@ export function coreVersion({ env = process.env, run = runCommand } = {}) {
 
 const firstLine = (s) => String(s).trim().split('\n')[0].slice(0, 200);
 
-// Issues the key through the Dashboard's api-key.js: generate, or rotate when the name is already taken. The command
-// output holds the key, so it is only parsed, never logged.
-function issueKey(zylosDir, { env, run }) {
+// Issues the key through the Dashboard's api-key.js. A key of this name that may not be kept (replace) is revoked
+// first; when generate fails because the name is already taken without a usable local key, it is revoked and generated
+// again. rotate is not used: it keeps the old scope. The command output holds the key, so it is only parsed, never
+// logged.
+function issueKey(zylosDir, { env, run, replace = false }) {
   const script = apiKeyScript(zylosDir);
-  const gen = run(process.execPath, [script, 'generate', KEY_NAME, KEY_SCOPE], { env });
-  const generated = gen.status === 0 ? /^Key: (\S+)$/m.exec(gen.stdout)?.[1] : null;
-  if (generated) return { key: generated, how: 'generated' };
-  const rot = run(process.execPath, [script, 'rotate', KEY_NAME], { env });
-  const rotated = rot.status === 0 ? /^New key: (\S+)$/m.exec(rot.stdout)?.[1] : null;
-  if (rotated) return { key: rotated, how: 'rotated' };
-  const why = gen.status === 0 || rot.status === 0 ? 'the output could not be read' : firstLine(rot.stderr || gen.stderr) || `exit ${rot.status ?? 'unknown'}`;
+  const revoke = () => run(process.execPath, [script, 'revoke', KEY_NAME], { env });
+  const generate = () => {
+    const r = run(process.execPath, [script, 'generate', KEY_NAME, KEY_SCOPE], { env });
+    return { r, key: r.status === 0 ? /^Key: (\S+)$/m.exec(r.stdout)?.[1] ?? null : null };
+  };
+  if (replace) revoke();
+  let g = generate();
+  if (g.key) return { key: g.key, how: replace ? 'replaced' : 'generated' };
+  if (!replace) {
+    revoke();
+    g = generate();
+    if (g.key) return { key: g.key, how: 'replaced' };
+  }
+  const why = g.r.status === 0 ? 'the output could not be read' : firstLine(g.r.stderr) || `exit ${g.r.status ?? 'unknown'}`;
   throw new Error(`api-key.js did not issue a key (${why})`);
 }
 
-// Gives this component a Dashboard API key limited to groups.read, kept in dashboard-key.json, on zylos-core 1.x
-// (a session_mode is set) from MIN_CORE_VERSION on. A stored key the Dashboard accepts, or one that cannot be checked
-// because the Dashboard is not reachable, is kept. Never throws; resolves to what was done.
+// Gives this component a Dashboard API key limited to groups.read and groups.control, kept in dashboard-key.json, on
+// zylos-core 1.x (a session_mode is set) from MIN_CORE_VERSION on. A stored key the Dashboard accepts with both
+// permissions, or one that cannot be checked because the Dashboard is not reachable, is kept; a refused key or one with
+// a narrower scope is revoked and generated again. Never throws; resolves to what was done.
 export async function provisionDashboardKey({
   env = process.env, zylosDir = defaultZylosDir(env), dataDir, run = runCommand, fetchImpl = globalThis.fetch,
   log = console.log, error = console.error,
@@ -78,9 +88,10 @@ export async function provisionDashboardKey({
     }
     const version = coreVersion({ env, run });
     if (version === null || compareVersions(version, MIN_CORE_VERSION) < 0) {
-      fail(`zylos-core ${version ?? 'version unknown'} cannot issue a Dashboard API key (${MIN_CORE_VERSION} or later needed); new sessions are not requested for expert templates`);
+      fail(`zylos-core ${version ?? 'version unknown'} cannot issue a Dashboard API key (${MIN_CORE_VERSION} or later needed); session groups are not restarted for expert templates`);
       return 'core_too_old';
     }
+    let replace = false;
     if (readKey(dataDir)) {
       try {
         await createDashboard({ zylosDir, dataDir, fetchImpl }).check();
@@ -91,16 +102,19 @@ export async function provisionDashboardKey({
           say(`Dashboard API key kept; it could not be checked (${err.message})`);
           return 'kept';
         }
-        say(`the stored Dashboard API key was refused (${err.message}); issuing a new one`);
+        say(err.code === 'insufficient_scope'
+          ? `the stored Dashboard API key lacks ${KEY_SCOPE}; revoking it and issuing a new one`
+          : `the stored Dashboard API key was refused (${err.message}); revoking it and issuing a new one`);
+        replace = true;
       }
     }
     if (!fs.existsSync(apiKeyScript(zylosDir))) throw new Error('the Dashboard api-key.js script was not found');
-    const { key, how } = issueKey(zylosDir, { env, run });
+    const { key, how } = issueKey(zylosDir, { env, run, replace });
     writeKey(dataDir, key);
     say(`Dashboard API key ${how} (${KEY_SCOPE})`);
     return how;
   } catch (err) {
-    fail(`Dashboard API key not set up (${err.message}); new sessions are not requested for expert templates`);
+    fail(`Dashboard API key not set up (${err.message}); session groups are not restarted for expert templates`);
     return 'failed';
   }
 }

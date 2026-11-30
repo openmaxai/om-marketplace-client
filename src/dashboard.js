@@ -3,8 +3,8 @@ import path from 'node:path';
 import { sendJson } from './http.js';
 import { readJson, writeJsonAtomic } from './state.js';
 
-// Read-only client of the zylos 1.x Dashboard API: session group observations through an API key limited to
-// groups.read. The key is exchanged for a session token, which is kept in memory only.
+// Client of the zylos 1.x Dashboard API through an API key limited to groups.read and groups.control: session group
+// observations, and the restart of a group. The key is exchanged for a session token, which is kept in memory only.
 
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 3470;
@@ -17,7 +17,9 @@ export const DEFAULT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 export const EXCHANGE_BACKOFF_MIN_MS = 60 * 1000;
 export const EXCHANGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
 export const KEY_NAME = 'om-marketplace-client';
-export const KEY_SCOPE = 'groups.read';
+export const KEY_SCOPE = 'groups.read,groups.control';
+// A group is restarted only after it has been idle this long.
+export const RESTART_IDLE_MIN_SECONDS = 5;
 export const KEY_FILE = 'dashboard-key.json';
 export const CREDENTIAL_ALERT = 'dashboard_credential_unavailable';
 // At most one warning per this period while the credential stays unavailable.
@@ -33,6 +35,15 @@ const WILDCARD = { '0.0.0.0': '127.0.0.1', '::': '::1' };
 const PRESENCE = new Set(['running', 'starting', 'not_running', 'unknown']);
 const STATE_KINDS = new Set(['working', 'idle', 'starting', 'stopping', 'offline', 'unknown']);
 const FLAGS = ['queued', 'blocked', 'waitingSlot', 'startFailed', 'unreadable', 'noResponse'];
+const SUBMISSIONS = new Set(['accepted', 'rejected', 'not_submitted', 'unknown']);
+const REQUIRED_SCOPES = KEY_SCOPE.split(',');
+
+// True when a scope (comma separated, in any order) grants every permission of KEY_SCOPE.
+export function scopeCovers(scope) {
+  if (typeof scope !== 'string') return false;
+  const have = new Set(scope.split(',').map((x) => x.trim()));
+  return REQUIRED_SCOPES.every((x) => have.has(x));
+}
 
 export const dashboardConfigFile = (zylosDir) => path.join(zylosDir, 'components', 'dashboard', 'config.json');
 export const keyFile = (dataDir) => path.join(dataDir, KEY_FILE);
@@ -86,7 +97,7 @@ export class DashboardError extends Error {
   }
 }
 
-// True when the error means no session request can be made at all; the other kinds concern one request.
+// True when the error means no group can be restarted at all; the other kinds concern one request.
 export const credentialUnavailable = (err) => err instanceof DashboardError && ['no_credential', 'credential', 'unreachable'].includes(err.kind);
 
 const errorCode = (data) => {
@@ -106,7 +117,7 @@ function classify(label, r, { exchange = false } = {}) {
 const str = (v) => (typeof v === 'string' && v ? v : null);
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
-// The fields of a group observation (detail or running list row) used to decide on a session request.
+// The fields of a group observation (detail or running list row) used to decide on a restart.
 export function observation(raw, id = null) {
   const g = raw && typeof raw === 'object' ? raw : {};
   const flags = g.flags && typeof g.flags === 'object' && !Array.isArray(g.flags) ? g.flags : {};
@@ -125,14 +136,11 @@ export function observation(raw, id = null) {
   };
 }
 
-// Why a new-session request may not be made to the group now, or null when it may. The DM group of a
-// starter message (dm) needs only a running group with a known run: the control queue delivers once it is idle.
-// Others also need an idle state for minIdle seconds that is not stale, no tool running, and no blocked, queued or
-// noResponse flag. The OpenMax turn check is the caller's.
-export function requestBlocker(g, { dm = false, minIdle = 0 } = {}) {
+// Why the group may not be restarted now, or null when it may: it must be running with a known run, idle for minIdle
+// seconds (not stale), with no tool running and no blocked, queued or noResponse flag.
+export function requestBlocker(g, { minIdle = RESTART_IDLE_MIN_SECONDS } = {}) {
   if (g.presence !== 'running') return 'not_running';
   if (!g.runId) return 'no_run';
-  if (dm) return null;
   if (g.stale || g.stateKind === 'unknown') return 'unknown';
   if (g.stateKind !== 'idle') return 'busy';
   if (!(g.duration >= minIdle)) return 'idle_short';
@@ -143,8 +151,27 @@ export function requestBlocker(g, { dm = false, minIdle = 0 } = {}) {
   return null;
 }
 
-// group(id) reads one group's detail; runningGroups() all running groups ({groups, listKnown}); check() makes sure a
-// token is held (exchanging the key when needed) and throws as a request would.
+const reasonOf = (data) => [data?.rejectionCode, data?.reason, errorCode(data)].find((c) => typeof c === 'string' && CODE_RE.test(c)) ?? null;
+
+// The outcome of a restart answer: accepted, rejected, not_submitted, unknown, stale_target (the run changed since it
+// was read), identity_unavailable (the session changed, or the run is not readable yet) or already_stopped.
+function restartOutcome(r) {
+  const reason = reasonOf(r.data);
+  const submission = SUBMISSIONS.has(r.data?.submission) ? r.data.submission : null;
+  const requestId = str(r.data?.requestId);
+  const lower = reason?.toLowerCase();
+  if (lower === 'stale_target' || reason === 'TARGET_MISMATCH') return { outcome: 'stale_target', reason, requestId };
+  if (lower === 'identity_unavailable' || lower === 'already_stopped') return { outcome: lower, reason, requestId };
+  if (submission && (submission !== 'accepted' || (r.status >= 200 && r.status < 300))) return { outcome: submission, reason, requestId };
+  if (r.status >= 500 || r.data?.unknown === true || reason === 'RESULT_UNKNOWN' || (r.status >= 200 && r.status < 300)) {
+    return { outcome: 'unknown', reason, requestId };
+  }
+  return { outcome: 'rejected', reason: reason ?? `http_${r.status}`, requestId };
+}
+
+// group(id) reads one group's detail; runningGroups() all running groups ({groups, listKnown}); restart(id, run) asks
+// for the restart of the group's observed run; check() makes sure a token is held (exchanging the key when needed) and
+// throws as a request would.
 export function createDashboard({
   zylosDir, dataDir, fetchImpl = globalThis.fetch, now = Date.now, timeoutMs = DASHBOARD_TIMEOUT_MS, signal = null,
 }) {
@@ -175,6 +202,9 @@ export function createDashboard({
       const exp = Date.parse(r.data.expires_at);
       const ttl = num(r.data.ttl_seconds);
       const expiresAt = Number.isFinite(exp) ? exp : now() + (ttl !== null && ttl > 0 ? ttl * 1000 : DEFAULT_TOKEN_TTL_MS);
+      if (typeof r.data.scope === 'string' && !scopeCovers(r.data.scope)) {
+        throw new DashboardError(`${label}: the key lacks ${KEY_SCOPE}`, { kind: 'credential', status: r.status, code: 'insufficient_scope' });
+      }
       token = { value: t, refreshAt: expiresAt - TOKEN_REFRESH_MARGIN_MS };
       failures = 0;
       retryAt = 0;
@@ -238,6 +268,31 @@ export function createDashboard({
       }
       return { groups, listKnown: false };
     },
+    // Sent once, never repeated: a 401 or 403 insufficient_scope, or a Dashboard not reachable, throws; a timeout is
+    // an unknown outcome. Resolves to {outcome, reason, requestId} (restartOutcome).
+    async restart(id, { runId, sessionId = null }) {
+      if (typeof id !== 'string' || !id || typeof runId !== 'string' || !runId) throw new TypeError('invalid restart target');
+      const pathname = `/api/groups/${encodeURIComponent(id)}/actions/restart`;
+      const label = `dashboard POST ${pathname}`;
+      const t = await getToken();
+      let r;
+      try {
+        r = await sendJson({
+          fetchImpl, url: new URL(pathname, dashboardAddress(zylosDir).origin), method: 'POST', timeoutMs, label, signal,
+          headers: { Authorization: `Bearer ${t}`, Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: { runId, sessionId: sessionId ?? null },
+        });
+      } catch (err) {
+        if (err.code === 'TIMEOUT' || err.code === 'ABORTED') return { outcome: 'unknown', reason: err.code, requestId: null };
+        throw new DashboardError(`${label}: ${err.code === 'REDIRECT_REFUSED' ? 'redirect refused' : 'not reachable'}`,
+          { kind: 'unreachable', status: err.status ?? 0, code: err.code ?? null });
+      }
+      if (r.status === 401 || (r.status === 403 && errorCode(r.data) === 'insufficient_scope')) {
+        if (token?.value === t) token = null;
+        throw classify(label, r);
+      }
+      return restartOutcome(r);
+    },
   };
 }
 
@@ -255,7 +310,7 @@ export function createCredentialAlert({ state, logger, now = Date.now }) {
   let warnedKind = null;
   return {
     unavailable(err) {
-      const msg = `Dashboard unavailable (${err.message}): ${ADVICE[err.kind] ?? ADVICE.unreachable}; no new sessions are requested`;
+      const msg = `Dashboard unavailable (${err.message}): ${ADVICE[err.kind] ?? ADVICE.unreachable}; session groups are not restarted for expert templates`;
       const added = state.setAlert(CREDENTIAL_ALERT, msg);
       if (added || err.kind !== warnedKind || now() - warnedAt >= CREDENTIAL_WARN_MS) {
         warnedAt = now();
