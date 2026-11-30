@@ -28,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the template (max 5 min), then sent with a restart note and an alert.
 
 ### Changed
-- Hook checks on 1.x cover `.claude/settings.json` and `.codex/hooks.json`;
-  a write with missing slot hooks fails at once with `inject_unavailable`.
+- Hook checks on 1.x cover `.claude/settings.json` and `.codex/hooks.json`,
+  plus `~/.gemini/config/hooks.json` when a group or the instance default
+  runtime is agy; a write with missing slot hooks fails at once with `inject_unavailable`.
 - Logs redact Dashboard API keys and session tokens.
 
 ## [0.12.3] - 2026-11-30
