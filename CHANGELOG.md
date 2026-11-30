@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-11-30
+
+### Added
+- zylos-core 1.x support (single and multi session mode), detected from
+  `.zylos/config.json` `session_mode`. Installs without `session_mode` keep
+  the 0.9 path unchanged; an unreadable mode skips the activation tick.
+- Dashboard client: a `groups.read,groups.control` API key is generated at
+  install, stored 0600 and revoked at uninstall; the session token is kept in
+  memory only. Without the key or the Dashboard, the client degrades and
+  raises an alert.
+- After a template write (hire, update, or a removal that unslots it), each
+  running, idle session group whose injection marker predates the write is
+  restarted at most once; any non-accepted result is logged and left to the
+  session-start fallback. Manual template edits only raise
+  `template_inject_missing`.
+- Per-group injection markers; `template_activated` is reported once a
+  session marker shows the current sha.
+- Starter message is held for the DM session group until its marker confirms
+  the template (max 5 min), then sent with a restart note and an alert.
+
+### Changed
+- Hook checks on 1.x cover `.claude/settings.json` and `.codex/hooks.json`;
+  a write with missing slot hooks fails at once with `inject_unavailable`.
+- Logs redact Dashboard API keys and session tokens.
+
 ## [0.12.3] - 2026-11-30
 
 ### Added
