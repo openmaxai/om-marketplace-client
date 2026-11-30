@@ -12,6 +12,7 @@ import {
   DAILY_RETRY_REQUESTS, DAILY_UPDATE_REQUESTS, DAILY_API_ERROR_REFUNDS, HOURLY_UPDATE_REQUESTS, UPDATE_REQUEST_INTERVAL_MS, CONTROL_ACK_DEADLINE_S, CONTROL_MAX_AGE_MS, PENDING_ALERT, PENDING_ALERT_MS, STATUS_MAX_AGE_MS, STUCK_ALERT, CONTROL_TIMEOUT_MS, ControlError, createControl, createActivation, readRuntimeStatus,
 } from '../src/activation.js';
 import { createReconciler } from '../src/reconcile.js';
+import { CREDENTIAL_ALERT, DashboardError } from '../src/dashboard.js';
 import { createStarter } from '../src/starter.js';
 import { MARKER_FILE, readMarker } from '../src/shard-emitter.js';
 import { ensureDeclarations, shardsDir } from '../src/shards.js';
@@ -152,6 +153,29 @@ test('while the zylos session mode cannot be read, a check neither confirms nor 
   assert.ok(f.pending(), 'still pending');
   mode = 'legacy';
   assert.equal(await a.tick(), 'confirmed');
+});
+
+test('on zylos-core 1.x a check raises the Dashboard credential alert while the Dashboard cannot be used; never on the legacy path', async (t) => {
+  const f = await harness(t);
+  let mode = 'multi';
+  let failure = new DashboardError('no Dashboard API key', { kind: 'no_credential' });
+  let checks = 0;
+  const dashboard = { async check() { checks += 1; if (failure) throw failure; } };
+  const a = f.make(undefined, { mode: () => mode, dashboard });
+  const alerts = () => f.state.read('status', { alerts: {} }).alerts;
+  await a.tick();
+  assert.match(alerts()[CREDENTIAL_ALERT].message, /no Dashboard API key/);
+  failure = new DashboardError('dashboard GET /api/groups/origin: HTTP 502', { kind: 'unavailable' });
+  await a.tick();
+  assert.ok(alerts()[CREDENTIAL_ALERT], 'a failed read alone does not clear or raise it');
+  failure = null;
+  await a.tick();
+  assert.equal(alerts()[CREDENTIAL_ALERT], undefined);
+  mode = 'legacy';
+  failure = new DashboardError('no Dashboard API key', { kind: 'no_credential' });
+  await a.tick();
+  assert.equal(checks, 3);
+  assert.equal(alerts()[CREDENTIAL_ALERT], undefined);
 });
 
 test('without the openmax component only the runtime status counts', async (t) => {

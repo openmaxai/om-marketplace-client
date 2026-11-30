@@ -18,6 +18,7 @@ import { STARTER_CHECK_MS, createStarter } from './starter.js';
 import { createOpenmaxIm } from './starter/im.js';
 import { createReconciler, enqueueUrgent, revokedEntry } from './reconcile.js';
 import { ACTIVATION_CHECK_MS, createActivation } from './activation.js';
+import { createDashboard } from './dashboard.js';
 import { createLocalSkillReporter } from './localscan.js';
 import { defaultZylosDir } from './shards.js';
 import { vendoredPolicyMatchesPin } from './policy/pin.js';
@@ -174,7 +175,8 @@ export function createRuntime({
       api, state, orgs, logger, enforce: revocationEnforcer({ skills, templates: () => templates, reconcile: () => reconcile }),
     });
     const im = createOpenmaxIm({ zylosDir });
-    const activation = createActivation({ state, dataDir, zylosDir, logger, im, flush: () => reconcile?.flushUrgent() });
+    const dashboard = createDashboard({ zylosDir, dataDir, fetchImpl, signal });
+    const activation = createActivation({ state, dataDir, zylosDir, logger, im, flush: () => reconcile?.flushUrgent(), dashboard });
     const starter = createStarter({
       api, state, orgs, logger, im, enabled: config.starter_message?.enabled !== false, activation,
       structured: config.starter_message?.structured !== false,
