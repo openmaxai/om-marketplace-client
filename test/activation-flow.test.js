@@ -276,6 +276,56 @@ test('1.x: a hire restarts the idle DM group, holds the starter message until it
   assert.equal(restarts.length, 1);
 });
 
+test('1.x: an uninstall that unslots the template restarts the running groups again; their next markers no longer list it', async (t) => {
+  const restarts = [];
+  const dm = { id: 'openmax:dm-cv-1', presence: 'running', stateKind: 'idle', stale: false, duration: 30, tool: null, flags: [], runId: 'run-1', sessionId: 'sess-1', runtime: 'codex' };
+  const dashboard = {
+    check: async () => {},
+    runningGroups: async () => ({ groups: [{ ...dm, runId: null, sessionId: null }], listKnown: true }),
+    group: async () => ({ ...dm }),
+    restart: async (id, run) => { restarts.push(id); return { outcome: 'accepted', reason: null, requestId: 'req-1' }; },
+  };
+  const f = await flow(t, { sessionMode: 'multi', dashboard });
+  f.fake.script('POST', C10, recordAll);
+  await f.order('write_template');
+  assert.equal(await f.templates.runNext(), 'succeeded');
+  await f.activation.settled();
+  assert.deepEqual(restarts, ['openmax:dm-cv-1']);
+  f.clock.t += 15_000;
+  assert.match(f.session('openmax:dm-cv-1')[0], /# Demo/);
+  await f.activation.tick();
+  f.clock.t += 60_000;
+  await f.order('uninstall');
+  assert.equal(await f.templates.runNext(), 'succeeded');
+  await f.activation.settled();
+  assert.deepEqual(restarts, ['openmax:dm-cv-1', 'openmax:dm-cv-1'], 'the removal restarts the group once');
+  f.clock.t += 15_000;
+  assert.deepEqual(f.session('openmax:dm-cv-1'), ['', '', '', '']);
+  for (let i = 0; i < 3; i++) {
+    f.clock.t += 30_000;
+    await f.activation.tick();
+  }
+  assert.equal(restarts.length, 2);
+  assert.deepEqual(f.reports(), [[{ kind: 'template_activated', adoption_id: ADOPTION, rendered_sha256: f.bundle.sha }]], 'nothing reported for the removal');
+});
+
+test('1.x: an uninstall that unslots nothing restarts nothing', async (t) => {
+  const restarts = [];
+  const dm = { id: 'openmax:dm-cv-1', presence: 'running', stateKind: 'idle', stale: false, duration: 30, tool: null, flags: [], runId: 'run-1', sessionId: 'sess-1', runtime: 'codex' };
+  const dashboard = {
+    check: async () => {},
+    runningGroups: async () => ({ groups: [{ ...dm, runId: null, sessionId: null }], listKnown: true }),
+    group: async () => ({ ...dm }),
+    restart: async (id) => { restarts.push(id); return { outcome: 'accepted', reason: null, requestId: 'req-1' }; },
+  };
+  const f = await flow(t, { sessionMode: 'multi', dashboard });
+  await f.order('uninstall');
+  assert.equal(await f.templates.runNext(), 'succeeded');
+  await f.activation.settled();
+  await f.activation.tick();
+  assert.deepEqual(restarts, []);
+});
+
 test('1.x: with the slot hooks missing from a hook file the write is reported as inject_unavailable with an alert, never held', async (t) => {
   const f = await flow(t, { sessionMode: 'multi' });
   fs.rmSync(path.join(f.zylosDir, '.codex', 'hooks.json'));

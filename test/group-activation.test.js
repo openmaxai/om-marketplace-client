@@ -195,6 +195,57 @@ test('two writes before the restarted session starts restart the group once; a s
   assert.deepEqual(f.restarted(), [OTHER, OTHER], 'a session started after the restart: the next write restarts it again');
 });
 
+test('a removal that unslotted a template is a write event: each running group whose session predates it is restarted once', async (t) => {
+  const f = await harness(t);
+  f.fake.script('POST', C10, recordAll, recordAll);
+  f.dash.groups.set(DM, idle(DM));
+  f.dash.groups.set(OTHER, idle(OTHER));
+  f.dash.groups.set('telegram:fresh', idle('telegram:fresh'));
+  f.dash.groups.set('telegram:off', idle('telegram:off', { presence: 'not_running' }));
+  const a = f.make();
+  f.adopt(A1, S1);
+  f.adopt(A2, S2);
+  f.marker(DM, [[A1, S1], [A2, S2]], f.clock.t - 60_000);
+  f.marker(OTHER, [[A1, S1], [A2, S2]], f.clock.t - 60_000);
+  f.state.update('adoptions', {}, (d) => { d[A1].state = 'removed'; });
+  const at = f.clock.t;
+  f.marker('telegram:fresh', [[A2, S2]], at);
+  assert.equal(a.recordRemove({ adoptionId: A1, at: new Date(at).toISOString() }), 'pending');
+  await a.settled();
+  assert.deepEqual(f.restarted().sort(), [DM, OTHER]);
+  assert.deepEqual(f.dash.restarts().find((c) => c[1] === OTHER)[2], { runId: `run-${OTHER}`, sessionId: `sess-${OTHER}` });
+  assert.ok(!f.dash.calls.some((c) => c[1] === 'telegram:off'));
+  assert.equal(f.state.read('adoptions', {})[A1].written_at, undefined, 'a removal records no write time');
+  assert.equal(await a.welcome(A1, { conversationId: 'cv-1' }), null, 'no starter message is held for a removal');
+  // The restarted sessions start without the removed adoption: nothing is reported for it, nothing restarted again.
+  f.advance(10_000);
+  f.marker(DM, [[A2, S2]]);
+  f.marker(OTHER, [[A2, S2]]);
+  for (let i = 0; i < 3; i++) {
+    f.advance(ACTIVATION_CHECK_MS);
+    await a.tick();
+  }
+  assert.equal(f.restarted().length, 2, 'at most once per group per removal');
+  assert.ok(!f.reports().some((r) => r.adoption_id === A1));
+});
+
+test('a removal event follows the write-event rules: busy groups wait, a pending accepted restart is not repeated', async (t) => {
+  const f = await harness(t);
+  f.dash.groups.set(OTHER, idle(OTHER));
+  f.dash.groups.set(DM, idle(DM, { stateKind: 'working' }));
+  const a = f.make();
+  await f.write(a, A1, S1);
+  assert.deepEqual(f.restarted(), [OTHER]);
+  f.advance(5000);
+  a.recordRemove({ adoptionId: A2, at: new Date(f.clock.t).toISOString() });
+  await a.settled();
+  assert.deepEqual(f.restarted(), [OTHER], 'the restart of the write is still pending; DM is busy');
+  f.dash.groups.set(DM, idle(DM));
+  f.advance(ACTIVATION_CHECK_MS);
+  await a.tick();
+  assert.deepEqual(f.restarted(), [OTHER, DM], 'DM restarted once for both events');
+});
+
 test('no write event, no restart: ticks with idle running groups and old markers restart nothing', async (t) => {
   const f = await harness(t);
   f.dash.groups.set(OTHER, idle(OTHER));
@@ -440,6 +491,17 @@ test('legacy path unchanged: without a session mode a write goes to the pending 
   assert.deepEqual(f.dash.calls, []);
   assert.equal(f.state.read('adoptions', {})[A1].written_at, undefined);
   assert.equal(fs.existsSync(path.join(f.dataDir, GROUP_MARKER_DIR)), false);
+});
+
+test('legacy path unchanged: without a session mode a removal goes to the pending record and the Dashboard is never used', async (t) => {
+  const f = await harness(t, { mode: 'legacy' });
+  f.dash.groups.set(OTHER, idle(OTHER));
+  const a = f.make();
+  assert.equal(a.recordRemove({ adoptionId: A1, at: new Date(f.clock.t).toISOString() }), undefined);
+  await a.settled();
+  assert.deepEqual(f.state.read('activation', null).pending.removed, [A1]);
+  await a.tick();
+  assert.deepEqual(f.dash.calls, []);
 });
 
 test('on 1.x the legacy record is left alone and holds nothing', async (t) => {

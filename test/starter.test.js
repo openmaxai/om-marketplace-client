@@ -695,11 +695,13 @@ test('1.x: after a restart of this component a held message is released at once 
 });
 
 test('1.x: the restart note fits the size limits with the largest content, the fallback text included', async (t) => {
-  const big = { ...CONTENT, firstGuide: '很长的引导。'.repeat(3000) };
+  const tasks = Array.from({ length: 3 }, () => ({ title: '\u{20000}'.repeat(40), prompt: DENSE(250) }));
+  const big = { templateName: '\u{20000}'.repeat(40), firstGuide: DENSE(1000), starterTasks: tasks };
   const s = await groupHeldSetup(t, { value: 'expired' }, { content: big });
   await s.starter.runHeld();
   const [sent] = sends(s.im);
   assert.ok(sent[1].text.endsWith(RESTART_NOTE));
+  assert.ok(sent[1].text.includes(TRUNCATION_SUFFIX));
   assert.ok(utf8Bytes(sent[1].text) <= MAX_BODY_BYTES);
 });
 

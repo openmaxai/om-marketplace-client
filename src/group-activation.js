@@ -5,8 +5,8 @@ import { readGroupMarker, readGroupMarkers } from './shard-emitter.js';
 import { noteRuntimes } from './shards.js';
 
 // Template activation on zylos-core 1.x. Every session start loads the current templates, so writing the template is
-// the only step that must succeed; the rest is best effort. A template write (hire or update) is one write event at
-// time T: each session group that was running before T (its marker is older than T, or missing) is restarted through
+// the only step that must succeed; the rest is best effort. A template write (hire or update), or a removal that took a
+// template out of its slot, is one write event at time T: each session group that was running before T (its marker is older than T, or missing) is restarted through
 // the Dashboard once it is idle, at most once per event. Events, their target groups and the restarts made are kept
 // in memory only. A starter message whose DM group is running waits for that group's marker to show the template,
 // CONFIRM_WAIT_MS at most.
@@ -55,18 +55,19 @@ export function createGroupActivation({
   const holds = new Map();
   let checkedAt = -Infinity;
   const tag = (ev) => `adoption ${ev.adoptionId}`;
+  const what = (ev) => `${ev.removed ? 'removal' : 'write'} of ${tag(ev)}`;
 
   function drop(ev, id, why) {
     ev.targets.delete(id);
     ev.outcomes.set(id, why);
-    logger.debug(`activation: group ${id} needs no restart for the write of ${tag(ev)} (${why})`);
+    logger.debug(`activation: group ${id} needs no restart for the ${what(ev)} (${why})`);
   }
 
   function degrade(ev, err) {
     ev.degraded = true;
     ev.targets.clear();
     if (credentialUnavailable(err)) credential.unavailable(err);
-    else logger.warn(`activation: session groups not restarted for the write of ${tag(ev)} (${err.message})`);
+    else logger.warn(`activation: session groups not restarted for the ${what(ev)} (${err.message})`);
   }
 
   // One check of a target group: dropped when a session started at or after T, or after an accepted restart of it;
@@ -98,16 +99,17 @@ export function createGroupActivation({
       ev.targets.delete(id);
       const res = await dashboard.restart(id, { runId: g.runId, sessionId: g.sessionId });
       ev.outcomes.set(id, res.outcome);
-      const what = `group ${id} for the write of ${tag(ev)}`;
+      const subj = `group ${id} for the ${what(ev)}`;
+      const next = ev.removed ? 'its next session no longer has the template' : 'its next session loads the template';
       if (res.outcome === 'accepted') {
         accepted.set(id, now());
-        logger.info(`activation: restart of ${what} accepted${res.requestId ? ` (request ${res.requestId})` : ''}`);
+        logger.info(`activation: restart of ${subj} accepted${res.requestId ? ` (request ${res.requestId})` : ''}`);
       } else if (res.outcome === 'already_stopped') {
-        logger.info(`activation: ${what} had already stopped; its next session loads the template`);
+        logger.info(`activation: ${subj} had already stopped; ${next}`);
       } else {
         const log = res.outcome === 'stale_target' || res.outcome === 'identity_unavailable' ? 'info' : 'warn';
-        logger[log](`activation: restart of ${what} ${res.outcome}${res.reason && res.reason !== res.outcome ? ` (${res.reason})` : ''};`
-          + ' not tried again, its next session loads the template');
+        logger[log](`activation: restart of ${subj} ${res.outcome}${res.reason && res.reason !== res.outcome ? ` (${res.reason})` : ''};`
+          + ` not tried again, ${next}`);
       }
       return undefined;
     } finally {
@@ -152,7 +154,7 @@ export function createGroupActivation({
       if (!m || m.at < ev.at) ev.targets.set(g.id, true);
     }
     ev.listedAll = true;
-    logger.info(`activation: template write of ${tag(ev)}: ${ev.targets.size} of ${ev.running.size} running session group(s) to restart once idle`);
+    logger.info(`activation: template ${what(ev)}: ${ev.targets.size} of ${ev.running.size} running session group(s) to restart once idle`);
   }
 
   function confirmedIn(group, ev) {
@@ -193,6 +195,14 @@ export function createGroupActivation({
     if (fresh.length && queue(fresh) > 0) await flush();
   }
 
+  function start(fields) {
+    const ev = { ...fields, targets: new Map(), outcomes: new Map(), running: new Set(), degraded: false, listedAll: false };
+    events.push(ev);
+    if (events.length > MAX_EVENTS) events = events.slice(-MAX_EVENTS);
+    ev.listed = list(ev).catch((err) => { ev.listedAll = true; degrade(ev, err); });
+    ev.done = ev.listed.then(() => checkTargets(ev)).catch((err) => logger.warn(`activation: write event (${what(ev)}) failed (${err.message})`));
+  }
+
   return {
     // A template write the market accepted, made at `at` (when the slots were changed): one write event.
     recordWrite({ adoptionId, renderedSha, at }) {
@@ -201,18 +211,21 @@ export function createGroupActivation({
       state.update('adoptions', {}, (d) => {
         if (d[adoptionId]?.bundle_sha256 === renderedSha) d[adoptionId].written_at = new Date(t).toISOString();
       });
-      const ev = { at: t, adoptionId, sha: renderedSha, targets: new Map(), outcomes: new Map(), running: new Set(), degraded: false, listedAll: false };
-      events.push(ev);
-      if (events.length > MAX_EVENTS) events = events.slice(-MAX_EVENTS);
-      ev.listed = list(ev).catch((err) => { ev.listedAll = true; degrade(ev, err); });
-      ev.done = ev.listed.then(() => checkTargets(ev)).catch((err) => logger.warn(`activation: write event of ${tag(ev)} failed (${err.message})`));
+      start({ at: t, adoptionId, sha: renderedSha, removed: false });
+      return 'pending';
+    },
+
+    // A template removal that took the adoption out of its slot at `at`: a write event too. No starter message follows.
+    recordRemove({ adoptionId, at }) {
+      if (!isCanonicalUuid(adoptionId)) return 'invalid';
+      start({ at: Number.isFinite(Date.parse(at)) ? Date.parse(at) : now(), adoptionId, sha: null, removed: true });
       return 'pending';
     },
 
     // For the starter message of a just written adoption: null to send it now (its DM group is not running, already
     // shows the template, cannot be named, or the Dashboard cannot be used), else {until, group} to hold it.
     async welcome(adoptionId, { conversationId = null } = {}) {
-      const ev = events.findLast((e) => e.adoptionId === adoptionId);
+      const ev = events.findLast((e) => e.adoptionId === adoptionId && !e.removed);
       if (!ev) return null;
       await ev.listed;
       if (ev.degraded) {
@@ -280,7 +293,7 @@ export function createGroupActivation({
           await ev.listed;
           await checkTargets(ev);
         } catch (err) {
-          logger.warn(`activation: write event of ${tag(ev)} not checked (${err.message})`);
+          logger.warn(`activation: write event (${what(ev)}) not checked (${err.message})`);
         }
       }
       events = events.filter((e) => e.targets.size > 0 || !e.listedAll);

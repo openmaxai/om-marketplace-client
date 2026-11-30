@@ -761,7 +761,8 @@ export function createActivation({
     },
     // A template uninstall that took the adoption out of its slot: it must be gone from the next session.
     recordRemove({ adoptionId, at }) {
-      if (!isCanonicalUuid(adoptionId) || onGroups()) return;
+      if (onGroups()) return groups.recordRemove({ adoptionId, at });
+      if (!isCanonicalUuid(adoptionId)) return undefined;
       merge(adoptionId, at, (q) => {
         if (q.removed.includes(adoptionId) && Date.parse(at) <= Date.parse(q.written_at)) return;
         q.targets = q.targets.filter((x) => x.adoption_id !== adoptionId);
