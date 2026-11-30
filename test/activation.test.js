@@ -137,6 +137,23 @@ test('no new session is requested with a missing or stale status file', async (t
   assert.equal(readRuntimeStatus(path.join(tmpHome(), 'none.json')), null);
 });
 
+test('while the zylos session mode cannot be read, a check neither confirms nor requests; it resumes once it can', async (t) => {
+  const f = await harness(t);
+  let mode = null;
+  const a = f.make(undefined, { mode: () => mode });
+  written(f, a);
+  f.status();
+  assert.equal(await a.tick(), 'mode_unreadable');
+  f.advance(ACTIVATION_CHECK_MS);
+  f.marker([{ adoption_id: A1, rendered_sha256: S1 }]);
+  f.status();
+  assert.equal(await a.tick(), 'mode_unreadable');
+  assert.deepEqual(f.controls, []);
+  assert.ok(f.pending(), 'still pending');
+  mode = 'legacy';
+  assert.equal(await a.tick(), 'confirmed');
+});
+
 test('without the openmax component only the runtime status counts', async (t) => {
   const f = await harness(t, { imAvailable: false, turn: () => true });
   const a = f.make();

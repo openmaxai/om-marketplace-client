@@ -5,6 +5,7 @@ import { isCanonicalUuid, isSha256Hex } from './ids.js';
 import { enqueueUrgent } from './reconcile.js';
 import { readMarker } from './shard-emitter.js';
 import { declarationsInPlace, declarationsReady, readSlots, writeSlots } from './shards.js';
+import { sessionMode } from './zylos-mode.js';
 
 // Template content reaches the Agent only through the session-start shards, so a written template takes effect when a
 // session next starts. The client asks for a new session itself once the Agent is idle, confirms from the shard
@@ -169,10 +170,11 @@ const isList = Array.isArray;
 // control_id, delivered_at, given_up_at, missing_at} or null: one request at most (counted in hooks_requests), given_up_at
 // when it could not be enqueued, missing_at when a session started after it and the hooks were still missing. It ends
 // once the hooks are present or at until.
-// im: the openmax IM (available(), openTurn()); flush(): sends the urgent reconcile queue; control: the control queue.
+// im: the openmax IM (available(), openTurn()); flush(): sends the urgent reconcile queue; control: the control queue;
+// mode(): the zylos session mode (sessionMode).
 export function createActivation({
   state, dataDir, zylosDir, logger, im = null, flush = async () => null, now = Date.now,
-  statusFile = defaultStatusFile(zylosDir), control = createControl(zylosDir),
+  statusFile = defaultStatusFile(zylosDir), control = createControl(zylosDir), mode = () => sessionMode(zylosDir),
 }) {
   const iso = () => new Date(now()).toISOString();
   const times = (x) => (isList(x) ? x.filter((t) => Number.isFinite(Date.parse(t))) : []);
@@ -633,8 +635,13 @@ export function createActivation({
     return r === 'requested' ? 'requested' : 'waiting';
   }
 
-  // onHooksReady: called once the Codex slot hooks a template write was held for are present.
+  // onHooksReady: called once the Codex slot hooks a template write was held for are present. Nothing is done
+  // ('mode_unreadable') while the session mode cannot be read.
   async function tick({ onHooksReady = () => {} } = {}) {
+    if (mode() === null) {
+      logger.debug('activation: zylos session mode unreadable; check skipped');
+      return 'mode_unreadable';
+    }
     try {
       await hooksStep(onHooksReady);
     } catch (err) {
