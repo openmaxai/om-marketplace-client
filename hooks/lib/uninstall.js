@@ -10,6 +10,7 @@ import { SKILL_DIR_PREFIX } from '../../src/land.js';
 import { readMarker } from '../../src/skills.js';
 import { quarantine as quarantineTemplate } from '../../src/templates.js';
 import { SLOT_COUNT, declaration, defaultZylosDir, emptySlots, shardName, shardsDir, syncHooks, writeSlots } from '../../src/shards.js';
+import { revokeDashboardKey, runCommand } from './dashboard-key.js';
 
 export const SERVICE = 'zylos-om-marketplace-client';
 export const REPORT_TIMEOUT_MS = 10_000;
@@ -143,15 +144,16 @@ async function reportUninstalled(rt, abort, log, timeoutMs) {
   }
 }
 
-// Stops the service, removes the slot declarations (no lock needed), then with the state lock quarantines market-managed
-// skills and templates and reports client_uninstalled (best effort, bounded). When the lock cannot be taken, content is
-// left in place. Revoked set, inventory and quarantine stay in the data dir.
+// Stops the service, revokes the Dashboard API key, removes the slot declarations (no lock needed), then with the state
+// lock quarantines market-managed skills and templates and reports client_uninstalled (best effort, bounded). When the
+// lock cannot be taken, content is left in place. Revoked set, inventory and quarantine stay in the data dir.
 export async function preUninstall({
   env = process.env, dataDir, zylosDir = defaultZylosDir(env), skillsDir = path.join(zylosDir, '.claude', 'skills'),
   stop = stopService, sync = syncHooks, lockWaitMs = LOCK_WAIT_MS, termGraceMs = TERM_GRACE_MS, reportTimeoutMs = REPORT_TIMEOUT_MS,
-  log = (l) => console.log(`[om-marketplace-client] ${l}`),
+  run = runCommand, log = (l) => console.log(`[om-marketplace-client] ${l}`),
 }) {
   stop();
+  revokeDashboardKey({ env, zylosDir, dataDir, run, log });
   step(log, 'removing the template shard declarations', () => removeDeclarations(zylosDir, dataDir, { env, sync, log }));
   let config = null;
   try { config = loadConfig(dataDir); } catch (err) { log(`no usable config (${err.message}); nothing is reported`); }

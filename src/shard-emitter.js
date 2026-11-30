@@ -2,8 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDataDir } from './config.js';
-import { INJECT_MAX_TOKENS, SHARD_BUDGET, SHARD_HEADER_RESERVE, SLOT_COUNT, estimateTokens, parseRole, readSlots, roleLines } from './shards.js';
+import {
+  INJECT_MAX_TOKENS, SHARD_BUDGET, SHARD_HEADER_RESERVE, SLOT_COUNT, defaultZylosDir, estimateTokens, parseRole, readSlots, roleLines,
+} from './shards.js';
 import { readJson, writeJsonAtomic } from './state.js';
+import { sessionMode, usesSessionGroups } from './zylos-mode.js';
 
 const MAX_FILE_BYTES = 64 << 10;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -184,9 +187,62 @@ export function readMarker(dataDir) {
   }
 }
 
-// Session-start output of shard n (1-based); shard 1 also writes the marker, its time taken before slots.json is read.
-// Never throws; anything unexpected prints nothing.
-export function emitSlot(n, { dataDir = resolveDataDir(process.env), now = Date.now } = {}) {
+// On zylos-core 1.x shard 1 also writes one marker per session group, D/injected.d/<encoded group>.json:
+// {group, run_id, session_id, at, items}, the templates the group's latest session was given. run_id and session_id
+// are kept for diagnosis only.
+export const GROUP_MARKER_DIR = 'injected.d';
+const MAX_GROUP_LEN = 128;
+const validGroup = (g) => typeof g === 'string' && g.length > 0 && g.length <= MAX_GROUP_LEN && !/[\u0000-\u001f\u007f]/.test(g);
+export const groupMarkerFile = (dataDir, group) => path.join(dataDir, GROUP_MARKER_DIR, `${encodeURIComponent(group)}.json`);
+
+function parseGroupMarker(m) {
+  const at = Date.parse(m?.at);
+  if (!validGroup(m?.group) || !Number.isFinite(at) || !Array.isArray(m.items)) return null;
+  const items = m.items.filter((i) => i && typeof i === 'object' && typeof i.adoption_id === 'string');
+  return { group: m.group, at, items };
+}
+
+// The marker of a group, or null when it is missing, unusable or names another group.
+export function readGroupMarker(dataDir, group) {
+  if (!validGroup(group)) return null;
+  try {
+    const m = parseGroupMarker(readJson(groupMarkerFile(dataDir, group), null));
+    return m?.group === group ? m : null;
+  } catch {
+    return null;
+  }
+}
+
+// Every usable group marker.
+export function readGroupMarkers(dataDir) {
+  let names = [];
+  try { names = fs.readdirSync(path.join(dataDir, GROUP_MARKER_DIR)).filter((n) => n.endsWith('.json')); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    try {
+      const m = parseGroupMarker(readJson(path.join(dataDir, GROUP_MARKER_DIR, n), null));
+      if (m && `${encodeURIComponent(m.group)}.json` === n) out.push(m);
+    } catch { /* skipped */ }
+  }
+  return out;
+}
+
+const idOrNull = (v) => (typeof v === 'string' && v && v.length <= 200 ? v : null);
+
+function writeGroupMarker(dataDir, { env, payload, at, items }) {
+  const group = env.ZYLOS_SESSION_GROUP;
+  if (!validGroup(group)) return;
+  fs.mkdirSync(path.join(dataDir, GROUP_MARKER_DIR), { recursive: true, mode: 0o700 });
+  writeJsonAtomic(groupMarkerFile(dataDir, group), {
+    group, run_id: idOrNull(env.ZYLOS_RUN_ID), session_id: idOrNull(payload?.session_id), at, items,
+  });
+}
+
+// Session-start output of shard n (1-based); shard 1 also writes the markers, their time taken before slots.json is
+// read. payload is the SessionStart hook input. Never throws; anything unexpected prints nothing.
+export function emitSlot(n, {
+  dataDir = resolveDataDir(process.env), now = Date.now, payload = null, env = process.env, zylosDir = defaultZylosDir(env),
+} = {}) {
   let at = null;
   let layout = { parts: [], items: [] };
   try {
@@ -195,6 +251,9 @@ export function emitSlot(n, { dataDir = resolveDataDir(process.env), now = Date.
   } catch { /* nothing printed */ }
   if (at) {
     try { writeJsonAtomic(path.join(dataDir, MARKER_FILE), { at, items: layout.items }); } catch { /* the session still starts */ }
+    try {
+      if (usesSessionGroups(sessionMode(zylosDir))) writeGroupMarker(dataDir, { env, payload, at, items: layout.items });
+    } catch { /* the session still starts */ }
   }
   return layout.parts[n - 1] ?? '';
 }

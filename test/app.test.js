@@ -183,6 +183,21 @@ test('template activation is checked by its own task, every 30 s, apart from the
   assert.equal(buildTasks(logger, {}).some((x) => x.name === 'activation'), false);
 });
 
+test('starter messages held for their DM session group are checked every 2 s, only while one is held', async () => {
+  const logger = { debug() {}, info() {}, warn() {}, error() {} };
+  const calls = [];
+  let held = 0;
+  const activation = { tick: async () => {}, holding: () => held, holdTick: async () => calls.push('hold') };
+  const starter = { runWaiting: async () => {}, runHeld: async () => calls.push('held') };
+  const task = buildTasks(logger, { activation, starter }).find((x) => x.name === 'welcome');
+  assert.equal(task.baseMs, 2000);
+  await task.run();
+  assert.deepEqual(calls, []);
+  held = 1;
+  await task.run();
+  assert.deepEqual(calls, ['hold', 'held']);
+});
+
 // Like pm2: a 'message' listener on the IPC channel keeps the process alive after main() returns.
 async function runSupervised(t, dataDir) {
   const hold = path.join(tmpHome(), 'hold-ipc.cjs');

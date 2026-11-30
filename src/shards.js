@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { COMPONENT_NAME } from './config.js';
 import { isCanonicalUuid, isSha256Hex } from './ids.js';
 import { readJson, writeJsonAtomic } from './state.js';
+import { sessionMode, usesSessionGroups } from './zylos-mode.js';
 
 export const SLOT_COUNT = 4;
 export const SLOTS_FILE = 'slots.json';
@@ -78,14 +79,67 @@ export function hookFile(zylosDir) {
   return runtimeOf(zylosDir) === 'codex' ? path.join(zylosDir, '.codex', 'hooks.json') : path.join(zylosDir, '.claude', 'settings.json');
 }
 
-// True when the hook sync has turned all four declarations into session-start hooks.
-export function hooksPresent(zylosDir) {
-  let cfg;
-  try { cfg = JSON.parse(fs.readFileSync(hookFile(zylosDir), 'utf8')); } catch { return false; }
+export const agyHookFile = (home = process.env.HOME || os.homedir()) => path.join(home, '.gemini', 'config', 'hooks.json');
+
+// Per zylos instance: true while the latest running-groups list showed a group running agy. A complete list without one
+// clears it; a partial list can only set it.
+const agyRunning = new Map();
+export function noteRuntimes(zylosDir, runtimes, { complete = true } = {}) {
+  const key = path.resolve(zylosDir);
+  if (runtimes.includes('agy')) agyRunning.set(key, true);
+  else if (complete) agyRunning.delete(key);
+}
+export const agyNoted = (zylosDir) => agyRunning.get(path.resolve(zylosDir)) === true;
+
+function instanceRuntime(zylosDir) {
+  try { return JSON.parse(fs.readFileSync(path.join(zylosDir, '.zylos', 'config.json'), 'utf8')).runtime ?? null; } catch { return null; }
+}
+
+// The hook files the slot hooks must be in: on zylos-core 1.x the hook sync writes both the Claude and the Codex file,
+// and the agy file is needed while a group runs agy; otherwise the file of the active runtime.
+export function hookFiles(zylosDir, { home } = {}) {
+  if (!usesSessionGroups(sessionMode(zylosDir))) return [hookFile(zylosDir)];
+  const files = [path.join(zylosDir, '.claude', 'settings.json'), path.join(zylosDir, '.codex', 'hooks.json')];
+  if (agyNoted(zylosDir) || instanceRuntime(zylosDir) === 'agy') files.push(agyHookFile(home));
+  return files;
+}
+
+const SLOT_COMMAND = (n) => (c) => c.includes('session-start-orchestrator.js') && c.trim().endsWith(` --shard ${shardName(n)}`);
+
+// The SessionStart commands of a Claude or Codex hook file: {hooks: {SessionStart: [{hooks: [{command}]}]}}.
+function sessionStartCommands(cfg) {
   const groups = cfg?.hooks?.SessionStart;
-  if (!Array.isArray(groups)) return false;
-  const commands = groups.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : [])).map((h) => h?.command).filter((c) => typeof c === 'string');
-  return SLOTS.every((n) => commands.some((c) => c.includes('session-start-orchestrator.js') && c.trim().endsWith(` --shard ${shardName(n)}`)));
+  if (!Array.isArray(groups)) return [];
+  return groups.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : [])).map((h) => h?.command).filter((c) => typeof c === 'string');
+}
+
+// Every command string anywhere below a SessionStart key (the agy hook file).
+function anySessionStartCommands(cfg) {
+  const out = [];
+  const walk = (v, under) => {
+    if (Array.isArray(v)) for (const x of v) walk(x, under);
+    else if (v && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) {
+        if (under && k === 'command' && typeof x === 'string') out.push(x);
+        else walk(x, under || k === 'SessionStart');
+      }
+    }
+  };
+  walk(cfg, false);
+  return out;
+}
+
+function slotHooksIn(file, commandsOf) {
+  let cfg;
+  try { cfg = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return false; }
+  const commands = commandsOf(cfg);
+  return SLOTS.every((n) => commands.some(SLOT_COMMAND(n)));
+}
+
+// True when the hook sync has turned all four declarations into session-start hooks in every hook file needed.
+export function hooksPresent(zylosDir, opts = {}) {
+  const agy = agyHookFile(opts.home);
+  return hookFiles(zylosDir, opts).every((f) => slotHooksIn(f, f === agy ? anySessionStartCommands : sessionStartCommands));
 }
 
 // True when every declaration is in place and its emitter resolves to this client's entry file.

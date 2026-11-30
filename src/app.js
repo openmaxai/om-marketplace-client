@@ -18,6 +18,8 @@ import { STARTER_CHECK_MS, createStarter } from './starter.js';
 import { createOpenmaxIm } from './starter/im.js';
 import { createReconciler, enqueueUrgent, revokedEntry } from './reconcile.js';
 import { ACTIVATION_CHECK_MS, createActivation } from './activation.js';
+import { WELCOME_POLL_MS } from './group-activation.js';
+import { createDashboard } from './dashboard.js';
 import { createLocalSkillReporter } from './localscan.js';
 import { defaultZylosDir } from './shards.js';
 import { vendoredPolicyMatchesPin } from './policy/pin.js';
@@ -66,10 +68,22 @@ export function buildTasks(logger, runtime = {}, commands = null, { pollNow = ()
   // write held for the Codex slot hooks runs at once when they appear.
   const activationTask = runtime.activation
     ? [{ name: 'activation', baseMs: ACTIVATION_CHECK_MS, run: () => runtime.activation.tick({ onHooksReady: pollNow }) }] : [];
+  // On zylos-core 1.x, while a starter message waits for its DM session group: checked every WELCOME_POLL_MS.
+  const welcomeTask = runtime.activation?.holding && runtime.starter
+    ? [{
+      name: 'welcome',
+      baseMs: WELCOME_POLL_MS,
+      run: async () => {
+        if (!runtime.activation.holding()) return;
+        await runtime.activation.holdTick();
+        await runtime.starter.runHeld();
+      },
+    }] : [];
   const proposalTask = runtime.proposals ? [{ name: 'proposals', baseMs: WATCH_INTERVAL_MS, run: () => runtime.proposals.tick({ onConfirmed: pollNow }) }] : [];
   return [
     ...activationTask,
     ...starterTask,
+    ...welcomeTask,
     ...proposalTask,
     {
       name: 'poll',
@@ -174,7 +188,8 @@ export function createRuntime({
       api, state, orgs, logger, enforce: revocationEnforcer({ skills, templates: () => templates, reconcile: () => reconcile }),
     });
     const im = createOpenmaxIm({ zylosDir });
-    const activation = createActivation({ state, dataDir, zylosDir, logger, im, flush: () => reconcile?.flushUrgent() });
+    const dashboard = createDashboard({ zylosDir, dataDir, fetchImpl, signal });
+    const activation = createActivation({ state, dataDir, zylosDir, logger, im, flush: () => reconcile?.flushUrgent(), dashboard });
     const starter = createStarter({
       api, state, orgs, logger, im, enabled: config.starter_message?.enabled !== false, activation,
       structured: config.starter_message?.structured !== false,

@@ -12,6 +12,7 @@ import {
   DAILY_RETRY_REQUESTS, DAILY_UPDATE_REQUESTS, DAILY_API_ERROR_REFUNDS, HOURLY_UPDATE_REQUESTS, UPDATE_REQUEST_INTERVAL_MS, CONTROL_ACK_DEADLINE_S, CONTROL_MAX_AGE_MS, PENDING_ALERT, PENDING_ALERT_MS, STATUS_MAX_AGE_MS, STUCK_ALERT, CONTROL_TIMEOUT_MS, ControlError, createControl, createActivation, readRuntimeStatus,
 } from '../src/activation.js';
 import { createReconciler } from '../src/reconcile.js';
+import { CREDENTIAL_ALERT, DashboardError } from '../src/dashboard.js';
 import { createStarter } from '../src/starter.js';
 import { MARKER_FILE, readMarker } from '../src/shard-emitter.js';
 import { ensureDeclarations, shardsDir } from '../src/shards.js';
@@ -135,6 +136,66 @@ test('no new session is requested with a missing or stale status file', async (t
   assert.equal(await a.tick(), 'busy');
   assert.deepEqual(f.controls, []);
   assert.equal(readRuntimeStatus(path.join(tmpHome(), 'none.json')), null);
+});
+
+test('while the zylos session mode cannot be read, a check neither confirms nor requests; it resumes once it can', async (t) => {
+  const f = await harness(t);
+  let mode = 'legacy';
+  const a = f.make(undefined, { mode: () => mode });
+  written(f, a);
+  mode = null;
+  f.status();
+  assert.equal(await a.tick(), 'mode_unreadable');
+  f.advance(ACTIVATION_CHECK_MS);
+  f.marker([{ adoption_id: A1, rendered_sha256: S1 }]);
+  f.status();
+  assert.equal(await a.tick(), 'mode_unreadable');
+  assert.deepEqual(f.controls, []);
+  assert.ok(f.pending(), 'still pending');
+  mode = 'legacy';
+  assert.equal(await a.tick(), 'confirmed');
+});
+
+test('a write, removal or starter message while the session mode cannot be read takes no path; the write is recorded once it can', async (t) => {
+  const f = await harness(t);
+  let mode = null;
+  const a = f.make(undefined, { mode: () => mode });
+  f.adopt(A1, S1);
+  assert.equal(a.recordWrite({ adoptionId: A1, renderedSha: S1, at: new Date(f.clock.t).toISOString() }), 'deferred');
+  assert.equal(a.recordRemove({ adoptionId: A2, at: new Date(f.clock.t).toISOString() }), 'deferred');
+  assert.equal(await a.welcome(A1), null);
+  assert.equal(a.isPending(A1), true, 'a held message stays held');
+  assert.equal(f.pending(), null);
+  f.status();
+  assert.equal(await a.tick(), 'mode_unreadable');
+  assert.deepEqual(f.controls, []);
+  mode = 'legacy';
+  f.advance(ACTIVATION_CHECK_MS);
+  f.marker([{ adoption_id: A1, rendered_sha256: S1 }]);
+  assert.equal(await a.tick(), 'confirmed');
+});
+
+test('on zylos-core 1.x a check raises the Dashboard credential alert while the Dashboard cannot be used; never on the legacy path', async (t) => {
+  const f = await harness(t);
+  let mode = 'multi';
+  let failure = new DashboardError('no Dashboard API key', { kind: 'no_credential' });
+  let checks = 0;
+  const dashboard = { async check() { checks += 1; if (failure) throw failure; } };
+  const a = f.make(undefined, { mode: () => mode, dashboard });
+  const alerts = () => f.state.read('status', { alerts: {} }).alerts;
+  await a.tick();
+  assert.match(alerts()[CREDENTIAL_ALERT].message, /no Dashboard API key/);
+  failure = new DashboardError('dashboard GET /api/groups/origin: HTTP 502', { kind: 'unavailable' });
+  await a.tick();
+  assert.ok(alerts()[CREDENTIAL_ALERT], 'a failed read alone does not clear or raise it');
+  failure = null;
+  await a.tick();
+  assert.equal(alerts()[CREDENTIAL_ALERT], undefined);
+  mode = 'legacy';
+  failure = new DashboardError('no Dashboard API key', { kind: 'no_credential' });
+  await a.tick();
+  assert.equal(checks, 3);
+  assert.equal(alerts()[CREDENTIAL_ALERT], undefined);
 });
 
 test('without the openmax component only the runtime status counts', async (t) => {

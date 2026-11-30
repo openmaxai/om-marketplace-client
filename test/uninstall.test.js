@@ -11,6 +11,8 @@ import { loadConfig, writeConfig } from '../src/config.js';
 import { StateLockedError, openState, processStartId, setLockHooks, writeJsonAtomic } from '../src/state.js';
 import { declaration, ensureDeclarations, readSlots, shardName, shardsDir, writeSlots } from '../src/shards.js';
 import { preUninstall, whenUnlocked } from '../hooks/lib/uninstall.js';
+import { apiKeyScript } from '../hooks/lib/dashboard-key.js';
+import { keyFile, writeKey } from '../src/dashboard.js';
 
 const ADOPTION = U(20);
 const C10 = `/api/v1/orgs/${ORG}/agents/${AGENT}/reconcile`;
@@ -89,6 +91,22 @@ test('pre-uninstall bounds the report and leaves content in place while the lock
   assert.ok(fs.existsSync(path.join(again.skillsDir, 'market--demo')));
   assert.deepEqual(declarations(again.zylosDir), [], 'declarations go even when the lock is unavailable');
   again.state.close();
+});
+
+test('pre-uninstall revokes the Dashboard API key after stopping the service and removes its file', async (t) => {
+  const s = await setup(t, (req) => ({ status: 200, json: { results: req.json.items.map((_, index) => ({ index, outcome: 'recorded' })) } }));
+  s.state.close();
+  writeKey(s.dataDir, 'zylos_ak_TESTKEY0123456789abcdef'); // gitleaks:allow (fake test fixture)
+  fs.mkdirSync(path.dirname(apiKeyScript(s.zylosDir)), { recursive: true });
+  fs.writeFileSync(apiKeyScript(s.zylosDir), '');
+  const calls = [];
+  const run = (file, args) => { calls.push(args.slice(1)); return { status: 0, stdout: '', stderr: '' }; };
+  const ok = await preUninstall({
+    env: baseEnv(s.dataDir), dataDir: s.dataDir, zylosDir: s.zylosDir, log: () => {}, stop: () => calls.push('stop'), sync: () => {}, run,
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(calls, ['stop', ['revoke', 'om-marketplace-client']]);
+  assert.equal(fs.existsSync(keyFile(s.dataDir)), false);
 });
 
 test('the pre-uninstall hook stops the service, works without a config and exits 0', () => {

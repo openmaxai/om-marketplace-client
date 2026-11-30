@@ -6,7 +6,7 @@ import {
 } from '../src/starter.js';
 import { ImError } from '../src/starter/im.js';
 import {
-  END_LINE, LINE_SEPARATOR, PREFIX, SAFETY_NOTICE, cleanContent, hiredLine, renderHired, renderStarter,
+  END_LINE, LINE_SEPARATOR, PREFIX, RESTART_NOTE, SAFETY_NOTICE, cleanContent, hiredLine, renderHired, renderStarter,
 } from '../src/starter/render.js';
 import { MAX_BODY_BYTES, MAX_FALLBACK_BYTES, RESERVED_METADATA_KEYS, TRUNCATION_SUFFIX, utf8Bytes } from '../src/starter/limits.js';
 import { WELCOME_MAX_HOLD_MS } from '../src/activation.js';
@@ -652,6 +652,78 @@ test('a message held until its session is sent at the latest when its hold ends'
   await s.starter.runWaiting();
   assert.deepEqual(s.market(), [':claim-starter', ':mark-starter-shown']);
   assert.equal(sends(s.im).length, 1);
+});
+
+// zylos-core 1.x: a message held for its DM session group, released as activation.welcomeHold says.
+async function groupHeldSetup(t, hold, { content = CONTENT } = {}) {
+  const h = await pullHarness(t);
+  h.fake.script('POST', CLAIM, claimed());
+  h.fake.script('POST', MARK, marked('sent'));
+  const im = fakeIm({ noRun: true });
+  const asked = [];
+  const activation = { isPending: () => true, welcomeHold: (id) => { asked.push(id); return hold.value; } };
+  const starter = createStarter({ api: h.api, state: h.state, orgs: h.orgs, logger: h.logger, im, now: h.now, content: async () => content, activation });
+  starter.enqueue({ orgId: ORG, adoptionId: ADOPTION, adoptedBy: ADOPTER, holdUntil: h.clock.t + 5 * 60 * 1000, holdGroup: 'openmax:dm-cv-1' });
+  const market = () => h.fake.market().map((r) => r.path.slice(B.length));
+  return { ...h, im, starter, market, asked, jobs: () => h.state.read('starters', {}) };
+}
+
+for (const [release, note] of [['confirmed', false], ['degraded', false], ['expired', true], ['lost', true]]) {
+  test(`1.x: a message held for its DM group is sent once the hold is ${release}, ${note ? 'with' : 'without'} the restart note`, async (t) => {
+    const hold = { value: 'held' };
+    const s = await groupHeldSetup(t, hold);
+    assert.equal(s.jobs()[ADOPTION].hold_group, 'openmax:dm-cv-1');
+    await s.starter.runAll();
+    await s.starter.runHeld();
+    assert.deepEqual(s.market(), []);
+    assert.deepEqual(s.im.calls, []);
+    hold.value = release;
+    await s.starter.runHeld();
+    assert.deepEqual(s.market(), [':claim-starter', ':mark-starter-shown']);
+    const [sent] = sends(s.im);
+    assert.equal(sent[1].text.endsWith(LINE_SEPARATOR + RESTART_NOTE), note, sent[1].text);
+    assert.equal(sent[1].text.split(RESTART_NOTE).length - 1, note ? 1 : 0);
+    assert.deepEqual(s.jobs(), {});
+  });
+}
+
+test('1.x: after a restart of this component a held message is released at once by the regular check, with the note', async (t) => {
+  const s = await groupHeldSetup(t, { value: 'lost' });
+  await s.starter.runWaiting();
+  assert.equal(sends(s.im).length, 1);
+  assert.ok(sends(s.im)[0][1].text.endsWith(RESTART_NOTE));
+});
+
+test('1.x: the restart note fits the size limits with the largest content, the fallback text included', async (t) => {
+  const tasks = Array.from({ length: 3 }, () => ({ title: '\u{20000}'.repeat(40), prompt: DENSE(250) }));
+  const big = { templateName: '\u{20000}'.repeat(40), firstGuide: DENSE(1000), starterTasks: tasks };
+  const s = await groupHeldSetup(t, { value: 'expired' }, { content: big });
+  await s.starter.runHeld();
+  const [sent] = sends(s.im);
+  assert.ok(sent[1].text.endsWith(RESTART_NOTE));
+  assert.ok(sent[1].text.includes(TRUNCATION_SUFFIX));
+  assert.ok(utf8Bytes(sent[1].text) <= MAX_BODY_BYTES);
+});
+
+test('1.x: runHeld touches only messages held for a DM group; the legacy hold keeps using isPending', async (t) => {
+  const pending = { value: true };
+  const s = await heldSetup(t, pending);
+  await s.starter.runHeld();
+  pending.value = false;
+  await s.starter.runHeld();
+  assert.deepEqual(s.market(), []);
+  await s.starter.runWaiting();
+  assert.deepEqual(s.market(), [':claim-starter', ':mark-starter-shown']);
+});
+
+test('1.x: the DM of a starter message is looked up with the same check as before a send; null when it is not a 1:1 DM', async (t) => {
+  const s = await setup(t, { claim: [] });
+  assert.equal(await s.starter.dmConversation({ orgId: ORG, adoptedBy: ADOPTER }), CONV);
+  assert.deepEqual(s.im.calls.map(([c]) => c), ['create_dm', 'get_conversation', 'member_list']);
+  const odd = await setup(t, { claim: [], im: fakeIm({ conv: { id: CONV, type: 'GROUP' } }) });
+  assert.equal(await odd.starter.dmConversation({ orgId: ORG, adoptedBy: ADOPTER }), null);
+  const down = await setup(t, { claim: [], im: fakeIm({ dmError: new ImError('x', { kind: 'timeout' }) }) });
+  assert.equal(await down.starter.dmConversation({ orgId: ORG, adoptedBy: ADOPTER }), null);
 });
 
 test('a starter message without a hold is claimed and sent in the same round as before', async (t) => {
