@@ -27,6 +27,7 @@ lifecycle:
     pre-uninstall: hooks/pre-uninstall.js
   preserve:
     - config.json
+    - dashboard-key.json
     - logs/
 
 bin:
