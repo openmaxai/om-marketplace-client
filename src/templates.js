@@ -14,6 +14,7 @@ import { PackageError } from './pkg/zip.js';
 import { SLOT_COUNT, declarationsReady, emptySlots, readSlots, roleLines, runtimeOf, writeSlots } from './shards.js';
 import { composeParts, slotParts } from './shard-emitter.js';
 import { JITTER_RATIO, POLL_INTERVAL_MS } from './scheduler.js';
+import { sessionMode, usesSessionGroups } from './zylos-mode.js';
 
 export const MAX_TOMBSTONES = 1000;
 const MAX_ROUND_GAP_MS = Math.ceil(POLL_INTERVAL_MS * (1 + JITTER_RATIO));
@@ -111,7 +112,7 @@ export function cleanLeftovers(dataDir) {
 // template_reports and resent unchanged first.
 export function createTemplates({
   api, state, orgs, logger, dataDir, zylosDir, revocations = null, emulatorOrigin = null, fetchImpl, now = Date.now, sleep, signal = null,
-  starter = null, activation = null,
+  starter = null, activation = null, mode = () => sessionMode(zylosDir),
 }) {
   const iso = () => new Date(now()).toISOString();
   const adoptions = () => state.read('adoptions', {});
@@ -315,15 +316,23 @@ export function createTemplates({
     logger.warn(`template intent ${it.id} reported as inject_unavailable: the slot hooks are still missing`);
     return { ...body, status: 'failed', error_code: 'CLIENT_INTERNAL', error_message: 'inject_unavailable', rendered_sha256: it.bundle_sha256 };
   }
+  // On zylos-core 1.x the hook sync writes every hook file, so missing slot hooks are an install problem: the write is
+  // reported as inject_unavailable.
+  function hooksMissing() {
+    const msg = 'template slot hooks are missing from the zylos hook files; run hooks/post-upgrade.js of this component, then adopt the template again';
+    if (state.setAlert('template_hooks_missing', msg)) logger.warn(msg);
+  }
   function hooksReady() {
     if (state.read('template_hooks', null) !== null) state.write('template_hooks', null);
     state.clearAlert('template_hooks_pending');
+    state.clearAlert('template_hooks_missing');
     activation?.hooksDone().catch(() => {});
   }
 
   async function write(it, body, queue) {
     if (!declarationsReady(zylosDir)) {
-      if (runtimeOf(zylosDir) === 'codex') return hooksPending(it, body, queue);
+      if (usesSessionGroups(mode())) hooksMissing();
+      else if (runtimeOf(zylosDir) === 'codex') return hooksPending(it, body, queue);
     } else {
       hooksReady();
     }
@@ -413,7 +422,8 @@ export function createTemplates({
 
   // A write the market accepted waits for a session to pick it up (activation); its starter message waits for that too
   // when a new session is requested at once, or until the session when none may be requested yet (activation.welcome).
-  // Every write order comes from a user's hire, update or switch, so the session is asked for on the quick path.
+  // Every write order comes from a user's hire, update or switch, so the session is asked for on the quick path. On
+  // zylos-core 1.x in multi mode the DM of the message is looked up first, so its session group can be named.
   // Recorded before the report is settled locally, so a crash in between records it again, unchanged.
   async function activate(r) {
     if (activation && r.activation?.rendered_sha256) {
@@ -422,15 +432,20 @@ export function createTemplates({
       });
     }
     if (!r.starter_adopted_by || !starter) return;
-    let holdUntil = null;
+    const who = { orgId: r.org_id, adoptedBy: r.starter_adopted_by, recipient: r.starter_recipient ?? null };
+    let hold = null;
     try {
-      holdUntil = (await activation?.welcome(r.adoption_id)) ?? null;
+      if (activation?.groupMode?.() === 'multi') {
+        hold = await activation.welcome(r.adoption_id, { conversationId: await starter.dmConversation?.(who) ?? null });
+      } else {
+        hold = (await activation?.welcome(r.adoption_id)) ?? null;
+      }
     } catch (err) {
       logger.warn(`new session for the starter message of adoption ${r.adoption_id} not requested: ${err.message}`);
     }
     starter.enqueue({
-      orgId: r.org_id, adoptionId: r.adoption_id, adoptedBy: r.starter_adopted_by, recipient: r.starter_recipient ?? null,
-      content: r.starter_content ?? null, holdUntil,
+      ...who, adoptionId: r.adoption_id, content: r.starter_content ?? null,
+      holdUntil: typeof hold === 'number' ? hold : hold?.until ?? null, ...(hold?.group ? { holdGroup: hold.group } : {}),
     });
   }
 
@@ -466,7 +481,7 @@ export function createTemplates({
       for (const it of queue) {
         if (!isTemplateIntent(it) || !LIVE.has(it.status)) continue;
         if (Date.parse(it.expires_at) <= t) {
-          if (it.op === 'write_template' && !declarationsReady(zylosDir) && runtimeOf(zylosDir) === 'codex') hooksAlert();
+          if (it.op === 'write_template' && !declarationsReady(zylosDir) && !usesSessionGroups(mode()) && runtimeOf(zylosDir) === 'codex') hooksAlert();
           logger.warn(`template intent ${it.id} expired before it was run; dropped`);
           setIntent(it.id, null);
           continue;

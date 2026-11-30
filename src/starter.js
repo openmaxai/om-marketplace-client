@@ -3,9 +3,10 @@ import { MarketError } from './http.js';
 import { isCanonicalUuid, isOrgOrMemberId, uuidv7 } from './ids.js';
 import { ImError } from './starter/im.js';
 import {
-  LIMITS, asksForCredential, cleanContent, cleanDisplayName, cleanText, fitContent, fitFallback, hasContent, renderHired, renderStarter,
+  LIMITS, LINE_SEPARATOR, RESTART_NOTE, asksForCredential, cleanContent, cleanDisplayName, cleanText, fitContent, fitFallback, hasContent,
+  renderHired, renderStarter,
 } from './starter/render.js';
-import { withinLimits } from './starter/limits.js';
+import { MAX_BODY_BYTES, MAX_FALLBACK_BYTES, utf8Bytes, withinLimits } from './starter/limits.js';
 
 // sha256 of the content as canonical JSON (object keys sorted at every level).
 const canonical = (v) => (Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
@@ -58,7 +59,9 @@ export function imReason(err) {
 // claimed before that time while activation.isPending(adoption) holds, so the message follows the session that has
 // the template; the claim still happens right before the send, so a hold never shortens STARTER_WAIT_MS or
 // STARTER_SEND_BY_MS, and the market's grace starts only at the claim. The hold is kept in the job, so it survives a
-// restart.
+// restart. On zylos-core 1.x a held job also names its DM session group (hold_group); the hold ends once
+// activation.welcomeHold says so, and a message released before its template was confirmed there (or after a restart
+// of this component) carries RESTART_NOTE (job.note).
 // content(job) returns {templateName, firstGuide, starterTasks: [{title, prompt}]} or null when it is not available;
 // by default it is the starter_content the market put on the write order.
 // With structured (starter_message.structured, default true) and an openmax that supports it, the message is sent as
@@ -151,17 +154,23 @@ export function createStarter({
   }
 
   // The message text from raw content through the whole pipeline, or null with the reason it may not be sent (why
-  // for the log, reason as a code).
-  function prepare(raw, addressee) {
+  // for the log, reason as a code). With note, RESTART_NOTE ends both texts, its room taken from the limits.
+  function prepare(raw, addressee, note = false) {
     const filtered = raw && cleanContent({ ...raw, addressee: '' });
     if (!filtered || !hasContent(filtered)) return { why: 'no content', reason: 'no_content' };
-    const clean = fitContent(filtered, limits);
+    const tail = note ? LINE_SEPARATOR + RESTART_NOTE : '';
+    const room = {
+      ...limits,
+      maxBodyBytes: (limits.maxBodyBytes ?? MAX_BODY_BYTES) - utf8Bytes(tail),
+      maxFallbackBytes: (limits.maxFallbackBytes ?? MAX_FALLBACK_BYTES) - utf8Bytes(tail),
+    };
+    const clean = fitContent(filtered, note ? room : limits);
     if (!clean) return { why: 'the message does not fit the IM size limit', reason: 'too_large' };
     if (asksForCredential(raw, clean) || (addressee && asksForCredential({ templateName: addressee }, { templateName: addressee }))) {
       return { why: 'it asks for a credential', reason: 'asks_for_credential', credential: true };
     }
-    const text = renderStarter({ ...clean, addressee: addressee ?? '' });
-    const fallbackText = fitFallback(clean, addressee ?? '', limits);
+    const text = renderStarter({ ...clean, addressee: addressee ?? '' }) + tail;
+    const fallbackText = fitFallback(clean, addressee ?? '', note ? room : limits) + tail;
     if (!withinLimits({ text, fallbackText }, limits)) return { why: 'the message does not fit the IM size limit', reason: 'too_large' };
     return { text, fallbackText };
   }
@@ -183,7 +192,7 @@ export function createStarter({
       logger.warn(`${tag(job)} not sent: content unavailable (${err.message})`);
       return drop(id);
     }
-    const before = prepare(raw, null);
+    const before = prepare(raw, null, job.note === true);
     if (before.why && !before.credential) {
       logger.info(`${tag(job)} not sent: ${before.why}`);
       return drop(id);
@@ -241,7 +250,7 @@ export function createStarter({
     if (dm.conversationId !== job.conversation_id) return { why: 'the DM changed after the claim', reason: 'dm_changed' };
     const name = cleanText(cleanDisplayName(dm.peer?.display_name), { max: LIMITS.addressee, multiline: false });
     if (confirms(job)) put(job.adoption_id, { recipient_name: name });
-    return prepare(raw, name);
+    return prepare(raw, name, job.note === true);
   }
 
   // Sends once nothing in the DM would take the message as a run's reply; gives up after STARTER_WAIT_MS.
@@ -369,6 +378,16 @@ export function createStarter({
   // like any other.
   function held(job) {
     if (job.stage !== 'claim' || !job.hold_until) return false;
+    if (job.hold_group) {
+      let hold = 'lost';
+      try { hold = activation?.welcomeHold?.(job.adoption_id) ?? 'lost'; } catch { /* released */ }
+      if (hold === 'held') return true;
+      const note = hold === 'expired' || hold === 'lost';
+      put(job.adoption_id, { hold_until: null, hold_group: null, ...(note ? { note: true } : {}) });
+      if (note) job.note = true;
+      logger.info(`${tag(job)}: released (${hold === 'lost' ? 'held before a restart' : hold})${note ? '; sent with the restart note' : ''}`);
+      return false;
+    }
     let pending = false;
     try { pending = Boolean(activation?.isPending(job.adoption_id)); } catch { /* unreadable: released */ }
     if (pending && now() < job.hold_until) return true;
@@ -376,8 +395,10 @@ export function createStarter({
     return false;
   }
 
+  // onlyWaiting: the jobs waiting for something (true), or only those held for their DM session group ('held').
   async function runJobs(onlyWaiting) {
     for (const job of Object.values(jobs())) {
+      if (onlyWaiting === 'held' && !(job.stage === 'claim' && job.hold_until && job.hold_group)) continue;
       if (onlyWaiting && job.stage !== 'waiting' && job.stage !== 'verifying' && job.stage !== 'confirm'
         && !(job.stage === 'claim' && job.hold_until)) continue;
       if (held(job)) continue;
@@ -417,7 +438,8 @@ export function createStarter({
     // Queues the starter message of an adoption whose first write the market accepted; a known adoption is not queued again.
     // recipient: who the message is for (the adopter when not given). holdUntil (ms): the message waits for its
     // template's session until then.
-    enqueue({ orgId, adoptionId, adoptedBy, recipient = null, content = null, holdUntil = null }) {
+    // holdGroup: on zylos-core 1.x, the DM session group the hold waits for.
+    enqueue({ orgId, adoptionId, adoptedBy, recipient = null, content = null, holdUntil = null, holdGroup = null }) {
       if (!isOrgOrMemberId(orgId) || !isCanonicalUuid(adoptionId) || !isOrgOrMemberId(adoptedBy)
         || (recipient !== null && !isOrgOrMemberId(recipient))) return false;
       let added = false;
@@ -427,6 +449,7 @@ export function createStarter({
           org_id: orgId, adoption_id: adoptionId, adopted_by_member_id: adoptedBy, recipient_member_id: recipient ?? adoptedBy, content,
           stage: 'claim', created_at: iso(), updated_at: iso(),
           ...(Number.isFinite(holdUntil) ? { hold_until: holdUntil } : {}),
+          ...(Number.isFinite(holdUntil) && typeof holdGroup === 'string' && holdGroup ? { hold_group: holdGroup } : {}),
         };
         added = true;
       });
@@ -439,5 +462,20 @@ export function createStarter({
 
     // Checks the jobs waiting for the DM to be free, for their template's session, or for a delivery lookup.
     runWaiting: () => serial(() => runJobs(true)),
+
+    // Checks only the jobs held for their DM session group (zylos-core 1.x).
+    runHeld: () => serial(() => runJobs('held')),
+
+    // The conversation id of the 1:1 DM between this Agent and the message's recipient, or null when it cannot be
+    // established; the same check as before a send.
+    async dmConversation({ orgId, adoptedBy, recipient = null }) {
+      try {
+        const job = { org_id: orgId, adopted_by_member_id: adoptedBy, recipient_member_id: recipient ?? adoptedBy };
+        return (await verifiedDm(job, await orgs.agentId(orgId)))?.conversationId ?? null;
+      } catch (err) {
+        logger.warn(`DM of the starter message not found (${err.message})`);
+        return null;
+      }
+    },
   };
 }

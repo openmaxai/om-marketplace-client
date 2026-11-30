@@ -176,6 +176,8 @@ const prefixed = (text) => authorLines(text).map((l) => PREFIX + l);
 // Lines are joined by a blank line, so a Markdown (GFM) renderer without hard-break handling shows each line, and so
 // each starter task, as its own paragraph; plain-text channels only see the extra spacing.
 export const LINE_SEPARATOR = '\n\n';
+// Added to a starter message sent before its template was confirmed in the DM's session.
+export const RESTART_NOTE = '专家需重启会话后生效，当前任务完成后将自动重启会话。';
 
 // hiredLine is the intro when there is no first guide; author text follows without a source line.
 export const hiredLine = (name) => `已聘用「${name}」，生效后就能用`;

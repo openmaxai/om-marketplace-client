@@ -5,7 +5,7 @@ import path from 'node:path';
 import { AGENT, ORG, U, pullHarness } from './fake/pull.js';
 import { startFakeStorage } from './fake/storage.js';
 import { templateBundle } from './fake/bundle.js';
-import { fakeZylos } from './fake/zylos.js';
+import { fakeZylos, writeSlotHooks } from './fake/zylos.js';
 import { tmpHome } from './helpers.js';
 import { fakeControl } from './fake/control.js';
 import { createIntentPuller } from '../src/intents.js';
@@ -30,12 +30,19 @@ const recordAll = (req) => ({ status: 200, json: { results: req.json.items.map((
 
 // Template write, uninstall and activation end to end: fake market and storage, a zylos dir with the slot hooks, a
 // fake control queue, a fake runtime status file and the real shard emitter writing the marker.
-async function flow(t, { starterMessage = false } = {}) {
+// sessionMode: write .zylos/config.json with it (zylos-core 1.x) and the slot hooks into both hook files; dashboard: the
+// Dashboard client of the activation.
+async function flow(t, { starterMessage = false, sessionMode = null, dashboard = null } = {}) {
   const h = await pullHarness(t, { orgs: {} });
   const storage = await startFakeStorage();
   t.after(storage.close);
   const zylosDir = fakeZylos({ hooks: true });
   ensureDeclarations(zylosDir);
+  if (sessionMode) {
+    fs.mkdirSync(path.join(zylosDir, '.zylos'), { recursive: true });
+    fs.writeFileSync(path.join(zylosDir, '.zylos', 'config.json'), JSON.stringify({ runtime: 'claude', session_mode: sessionMode }));
+    writeSlotHooks(zylosDir, { runtime: 'codex' });
+  }
   const queue = fakeControl(zylosDir, path.join(tmpHome(), 'controls.jsonl'));
   const controls = queue.enqueued;
   const statusFile = path.join(zylosDir, 'activity-monitor', 'agent-status.json');
@@ -63,10 +70,12 @@ async function flow(t, { starterMessage = false } = {}) {
   } });
   h.fake.script('POST', C15, applied, applied);
   const starts = [];
-  const starter = { enqueue: (x) => starts.push(x) };
+  const lookups = [];
+  const starter = { enqueue: (x) => starts.push(x), dmConversation: async (x) => { lookups.push(x); return 'cv-1'; } };
   let reconcile = null;
   const activation = createActivation({
     state: h.state, dataDir: h.dataDir, zylosDir, logger: h.logger, im: { available: () => false }, flush: () => reconcile.flushUrgent(), now: h.now,
+    dashboard,
   });
   const templates = createTemplates({
     api: h.api, state: h.state, orgs: h.orgs, logger: h.logger, dataDir: h.dataDir, zylosDir, emulatorOrigin: storage.origin, now: h.now,
@@ -74,11 +83,15 @@ async function flow(t, { starterMessage = false } = {}) {
   });
   reconcile = createReconciler({ api: h.api, state: h.state, orgs: h.orgs, skills: null, templates, logger: h.logger, now: h.now });
   // A session starts: zylos runs the four shards, the first writes the marker.
-  const session = () => [1, 2, 3, 4].map((n) => emitSlot(n, { dataDir: h.dataDir, now: h.now }));
+  const session = (group = null) => [1, 2, 3, 4].map((n) => emitSlot(n, {
+    dataDir: h.dataDir, now: h.now, zylosDir, env: group ? { ZYLOS_SESSION_GROUP: group, ZYLOS_RUN_ID: 'run-2' } : {}, payload: { session_id: 'sess-2' },
+  }));
   const reports = () => h.fake.requests.filter((r) => r.path === C10).map((r) => r.json.items);
   const writeResults = () => h.fake.requests.filter((r) => r.path === C15).map((r) => r.json);
   const intents = [];
-  return { ...h, queue, intents, writeResults, bundle, zylosDir, controls, status, order, templates, activation, reconcile, starts, session, reports };
+  return {
+    ...h, queue, intents, writeResults, bundle, zylosDir, controls, status, order, templates, activation, reconcile, starts, lookups, session, reports,
+  };
 }
 
 test('a template write is activated: an Agent idle 30 s is asked at once through the control queue, marker written, template_activated reported', async (t) => {
@@ -232,4 +245,43 @@ test('upgrade from 0.5.4: an earlier adoption is confirmed by the next natural s
   assert.deepEqual(f.controls(), []);
   start();
   assert.equal(f.state.read('activation', null).passive, null);
+});
+
+// zylos-core 1.x end to end: the template write restarts the idle DM group through the Dashboard, the starter message
+// is held for it, the restarted session's shard writes the group marker, the hold ends and template_activated is sent.
+test('1.x: a hire restarts the idle DM group, holds the starter message until its marker shows the template, and reports it', async (t) => {
+  const restarts = [];
+  const dm = { id: 'openmax:dm-cv-1', presence: 'running', stateKind: 'idle', stale: false, duration: 30, tool: null, flags: [], runId: 'run-1', sessionId: 'sess-1', runtime: 'codex' };
+  const dashboard = {
+    check: async () => {},
+    runningGroups: async () => ({ groups: [{ ...dm, runId: null, sessionId: null }], listKnown: true }),
+    group: async () => ({ ...dm }),
+    restart: async (id, run) => { restarts.push([id, run]); return { outcome: 'accepted', reason: null, requestId: 'req-1' }; },
+  };
+  const f = await flow(t, { starterMessage: true, sessionMode: 'multi', dashboard });
+  await f.order('write_template');
+  assert.equal(await f.templates.runNext(), 'succeeded');
+  assert.deepEqual(f.controls(), [], 'no control queue request on 1.x');
+  assert.deepEqual(restarts, [['openmax:dm-cv-1', { runId: 'run-1', sessionId: 'sess-1' }]]);
+  assert.deepEqual(f.lookups, [{ orgId: ORG, adoptedBy: ADOPTER, recipient: null }]);
+  assert.deepEqual(f.starts.map((x) => [x.holdUntil, x.holdGroup]), [[f.clock.t + 5 * 60 * 1000, 'openmax:dm-cv-1']]);
+  assert.equal(f.activation.welcomeHold(ADOPTION), 'held');
+  f.clock.t += 15_000;
+  const out = f.session('openmax:dm-cv-1');
+  assert.match(out[0], /# Demo/);
+  assert.equal(f.activation.welcomeHold(ADOPTION), 'confirmed');
+  f.fake.script('POST', C10, recordAll);
+  await f.activation.tick();
+  assert.deepEqual(f.reports(), [[{ kind: 'template_activated', adoption_id: ADOPTION, rendered_sha256: f.bundle.sha }]]);
+  assert.equal(restarts.length, 1);
+});
+
+test('1.x: with the slot hooks missing from a hook file the write is reported as inject_unavailable with an alert, never held', async (t) => {
+  const f = await flow(t, { sessionMode: 'multi' });
+  fs.rmSync(path.join(f.zylosDir, '.codex', 'hooks.json'));
+  await f.order('write_template');
+  assert.equal(await f.templates.runNext(), 'failed');
+  assert.equal(f.writeResults()[0].error_message, 'inject_unavailable');
+  assert.ok(f.state.read('status', { alerts: {} }).alerts.template_hooks_missing);
+  assert.equal(f.state.read('template_hooks', null), null);
 });
