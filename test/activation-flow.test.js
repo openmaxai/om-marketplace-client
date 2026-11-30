@@ -342,12 +342,30 @@ test('a write while the session mode cannot be read waits: nothing lands, no con
   assert.deepEqual(f.controls(), []);
 });
 
-test('1.x: with the slot hooks missing from a hook file the write is reported as inject_unavailable with an alert, never held', async (t) => {
-  const f = await flow(t, { sessionMode: 'multi' });
+test('1.x: with the slot hooks missing from a hook file the write fails as inject_unavailable with an alert: nothing written, no write event, no restart', async (t) => {
+  const calls = [];
+  const dashboard = {
+    check: async () => {},
+    runningGroups: async () => { calls.push('list'); return { groups: [], listKnown: true }; },
+    group: async () => { calls.push('group'); return null; },
+    restart: async (id) => { calls.push(`restart:${id}`); return { outcome: 'accepted', reason: null, requestId: 'req-1' }; },
+  };
+  const f = await flow(t, { sessionMode: 'multi', starterMessage: true, dashboard });
   fs.rmSync(path.join(f.zylosDir, '.codex', 'hooks.json'));
   await f.order('write_template');
   assert.equal(await f.templates.runNext(), 'failed');
-  assert.equal(f.writeResults()[0].error_message, 'inject_unavailable');
+  assert.deepEqual(f.writeResults().map((b) => [b.status, b.error_code, b.error_message]), [['failed', 'CLIENT_INTERNAL', 'inject_unavailable']]);
   assert.ok(f.state.read('status', { alerts: {} }).alerts.template_hooks_missing);
   assert.equal(f.state.read('template_hooks', null), null);
+  assert.equal(readSlots(f.dataDir)?.['1'] ?? null, null);
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'templates', ADOPTION)), false);
+  assert.equal(f.fake.requests.filter((r) => r.path === C04).length, 0);
+  await f.activation.settled();
+  for (let i = 0; i < 3; i++) {
+    f.clock.t += ACTIVATION_CHECK_MS;
+    await f.activation.tick();
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(f.starts, []);
+  assert.deepEqual(f.controls(), []);
 });

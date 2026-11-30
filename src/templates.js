@@ -317,10 +317,12 @@ export function createTemplates({
     return { ...body, status: 'failed', error_code: 'CLIENT_INTERNAL', error_message: 'inject_unavailable', rendered_sha256: it.bundle_sha256 };
   }
   // On zylos-core 1.x the hook sync writes every hook file, so missing slot hooks are an install problem: the write is
-  // reported as inject_unavailable.
-  function hooksMissing() {
+  // reported as inject_unavailable at once, with nothing written, so no write event is recorded and no group restarted.
+  function hooksMissing(it, body) {
     const msg = 'template slot hooks are missing from the zylos hook files; run hooks/post-upgrade.js of this component, then adopt the template again';
     if (state.setAlert('template_hooks_missing', msg)) logger.warn(msg);
+    logger.warn(`template intent ${it.id} reported as inject_unavailable: the slot hooks are missing`);
+    return { ...body, status: 'failed', error_code: 'CLIENT_INTERNAL', error_message: 'inject_unavailable', rendered_sha256: it.bundle_sha256 };
   }
   function hooksReady() {
     if (state.read('template_hooks', null) !== null) state.write('template_hooks', null);
@@ -336,7 +338,7 @@ export function createTemplates({
       return 'deferred';
     }
     if (!declarationsReady(zylosDir)) {
-      if (usesSessionGroups(m)) hooksMissing();
+      if (usesSessionGroups(m)) return hooksMissing(it, body);
       else if (runtimeOf(zylosDir) === 'codex') return hooksPending(it, body, queue);
     } else {
       hooksReady();
