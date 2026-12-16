@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-16
+
+### Changed
+- The standalone client refuses to install where it is not needed
+  (cws-marketplace#166): since openmax 2.41.0 the Market client is built into
+  the openmax component (`src/market`). The post-install hook now checks the
+  installed openmax first and, when it finds the module entry
+  `src/market/main.js` or an openmax version of 2.41.0 or later (its
+  prereleases included), exits 78 before writing config.json, declaring shards
+  or creating a Dashboard key. Its message says the install did NOT take effect
+  (a terminal `zylos add` still prints zylos-core's success line) and tells the
+  operator to run `zylos remove om-marketplace-client`. Older openmax installs
+  are not affected.
+- While the built-in module runs (a live process holds its state lock under
+  `components/openmax/market`), the service exits 78 at start (pm2 does not
+  restart it) and writes `yielded.json` in its data dir, atomically:
+  `{"yielded_to":"openmax-builtin","version":"<client version>","at":"<ISO time>","reason":"builtin_lock_held"}`.
+  openmax's standalone-client guard reads it, so an Agent that ran 0.13.0
+  beside the built-in module and upgrades is not left with neither running.
+  A later normal start (once it holds its state lock) removes the marker. The
+  check runs in `src/main.js` before the rest of the client is loaded, so the
+  yielding process ends within tens of milliseconds. An installed but idle
+  module (openmax keeps it off while this client is installed) does not stop
+  the service.
+- `market-client start` starts nothing (exit 78) while the built-in module
+  runs, and skips the post-install hook when config.json exists, no `COCO_*`
+  variable is set and the service is online.
+- The post-upgrade hook prints a notice on an Agent with the built-in module;
+  the upgrade itself goes on and the client keeps running.
+
 ## [0.13.0] - 2026-11-30
 
 ### Added

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigError, EXIT_CONFIG, configPath, loadConfig } from './config.js';
+import { REMOVE_HINT, builtinRunning } from './builtin.js';
+import { defaultZylosDir } from './shards.js';
 
 export const SERVICE_NAME = 'zylos-om-marketplace-client';
 export const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -60,14 +62,32 @@ const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch
 // the service for a poll round (up to PULL_RETRIES more after a transient failure) and checks that its install order
 // pull succeeded. A state lock held by a process pm2 does not run fails at once. Returns {code, message}.
 // sync(config) runs one poll round (handed to the service); readStatus(config) is the `status --json` view.
+// While openmax's built-in Market client runs nothing is done (exit 78), so pm2 never shows this app online beside it.
+// The post-install hook is skipped when it has nothing to do: config.json exists, no COCO_* variable is set and the
+// service is online (a re-check after install). Otherwise it runs, as after a reinstall that kept config.json.
 export async function startService({
   dataDir, pm2 = createPm2(), postInstall = () => runPostInstall(), sync, readStatus, print = () => {}, now = Date.now, wait = sleep,
   lockWaitMs = LOCK_WAIT_MS, ecosystem = ECOSYSTEM, retries = PULL_RETRIES, retryDelayMs = PULL_RETRY_DELAY_MS,
+  env = process.env, builtin = () => builtinRunning(defaultZylosDir(env)),
 }) {
   const fail = (message, code = 1) => ({ code, message });
+  const builtinPid = builtin();
+  if (builtinPid) {
+    return fail(`the Agent Market client built into OpenMax is running (pid ${builtinPid}); this standalone client is not needed `
+      + `and was not started. Remove it with \`${REMOVE_HINT}\`.`, EXIT_CONFIG);
+  }
   const before = readText(configPath(dataDir));
-  const hook = await postInstall();
-  if (hook !== 0) return fail(`post-install failed (exit ${hook}); the service was not started`, hook === EXIT_CONFIG ? EXIT_CONFIG : 1);
+  const installVars = Object.keys(env).some((k) => k.startsWith('COCO_'));
+  let online = false;
+  if (before !== null && !installVars) {
+    try { online = (await pm2.status(SERVICE_NAME)) === 'online'; } catch { /* checked again below */ }
+  }
+  if (online) {
+    print('config.json exists and the service is online; post-install skipped');
+  } else {
+    const hook = await postInstall();
+    if (hook !== 0) return fail(`post-install failed (exit ${hook}); the service was not started`, hook === EXIT_CONFIG ? EXIT_CONFIG : 1);
+  }
   let config;
   try {
     config = loadConfig(dataDir);
