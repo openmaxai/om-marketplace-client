@@ -6,6 +6,7 @@ import { createRuntime } from '../../src/app.js';
 import { createLogger } from '../../src/logger.js';
 import { StateLockedError, lockDataDir, readJson, verifiedLockHolder } from '../../src/state.js';
 import { isCanonicalUuid } from '../../src/ids.js';
+import { detectBuiltinMarket } from '../../src/builtin.js';
 import { SKILL_DIR_PREFIX } from '../../src/land.js';
 import { readMarker } from '../../src/skills.js';
 import { quarantine as quarantineTemplate } from '../../src/templates.js';
@@ -147,10 +148,13 @@ async function reportUninstalled(rt, abort, log, timeoutMs) {
 // Stops the service, revokes the Dashboard API key, removes the slot declarations (no lock needed), then with the state
 // lock quarantines market-managed skills and templates and reports client_uninstalled (best effort, bounded). When the
 // lock cannot be taken, content is left in place. Revoked set, inventory and quarantine stay in the data dir.
+// When openmax carries the built-in Market client, no market--* skill is touched: they share the skills directory, and
+// a refused install (no config, so no inventory) or a skill the built-in module took over would otherwise be moved
+// (cws-marketplace#166).
 export async function preUninstall({
   env = process.env, dataDir, zylosDir = defaultZylosDir(env), skillsDir = path.join(zylosDir, '.claude', 'skills'),
   stop = stopService, sync = syncHooks, lockWaitMs = LOCK_WAIT_MS, termGraceMs = TERM_GRACE_MS, reportTimeoutMs = REPORT_TIMEOUT_MS,
-  run = runCommand, log = (l) => console.log(`[om-marketplace-client] ${l}`),
+  run = runCommand, detect = detectBuiltinMarket, log = (l) => console.log(`[om-marketplace-client] ${l}`),
 }) {
   stop();
   revokeDashboardKey({ env, zylosDir, dataDir, run, log });
@@ -167,9 +171,14 @@ export async function preUninstall({
     return false;
   }
   try {
-    // An unreadable inventory falls back to the marker check alone.
-    const installs = rt ? step(log, 'reading the inventory', () => rt.state.read('installs', {})) : null;
-    quarantineSkills(skillsDir, dataDir, installs ?? null, log);
+    const builtin = step(log, 'checking for the built-in Market client', () => detect(zylosDir));
+    if (builtin?.builtin) {
+      log(`skills left in place: the Agent Market client built into openmax${builtin.version ? ` ${builtin.version}` : ''} manages ${SKILL_DIR_PREFIX}* skills`);
+    } else {
+      // An unreadable inventory falls back to the marker check alone.
+      const installs = rt ? step(log, 'reading the inventory', () => rt.state.read('installs', {})) : null;
+      quarantineSkills(skillsDir, dataDir, installs ?? null, log);
+    }
     let tdirs = [];
     try { tdirs = fs.readdirSync(path.join(dataDir, 'templates')).filter(isCanonicalUuid); } catch { /* none */ }
     for (const id of tdirs) step(log, `quarantining template ${id}`, () => { if (quarantineTemplate(dataDir, id)) log(`template ${id} moved to quarantine`); });

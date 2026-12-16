@@ -37,6 +37,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The post-upgrade hook prints a notice on an Agent with the built-in module;
   the upgrade itself goes on and the client keeps running.
 
+### Fixed
+- Removing the client next to the built-in module no longer moves the built-in
+  module's skills: both share `.claude/skills`, and the pre-uninstall hook
+  quarantined every `market--*` skill with a skill marker when it had no
+  inventory (a refused install has no config.json), and a skill still in its
+  inventory after the built-in module took it over. When the installed openmax
+  carries the built-in module (same check as the post-install hook), the
+  pre-uninstall hook leaves every `market--*` skill in place and still stops
+  the service, revokes its Dashboard key, removes its shard declarations,
+  quarantines its own templates and clears its slots.
+
 ## [0.13.0] - 2026-11-30
 
 ### Added
