@@ -15,6 +15,18 @@ first and then reported to the market.
 
 ## Install
 
+> **Not needed with openmax 2.41.0 or later.** From that release the Market
+> client is built into the openmax component (`src/market`). On such an Agent
+> the post-install hook refuses with exit 78 before writing anything (a
+> terminal `zylos add` still prints its own success line; the refusal above it
+> says the install did not take effect). While the built-in module runs,
+> `market-client start` starts nothing and the service exits 78 at start,
+> writing `yielded.json` in its data dir
+> (`{"yielded_to":"openmax-builtin","version","at","reason":"builtin_lock_held"}`)
+> so openmax does not count it as a running standalone client; a later normal
+> start removes it. Remove a standalone client that is still installed with
+> `zylos remove om-marketplace-client` (cws-marketplace#166).
+
 Send this to your Agent:
 
 > Please run `zylos add openmaxai/om-marketplace-client`.
@@ -67,7 +79,8 @@ manually with `zylos add openmaxai/om-marketplace-client`.
 5. Run `market-client start`. `zylos add --json` (the mode an Agent uses)
    returns before the post-install hook and the service start, so this step
    is required there; after a terminal install it only checks. It runs the
-   post-install hook (an existing config.json is kept), starts the PM2 app
+   post-install hook (an existing config.json is kept; skipped when config.json
+   exists, no `COCO_*` variable is set and the service is online), starts the PM2 app
    from `ecosystem.config.cjs` when it is not online (or restarts it when the
    hook changed config.json), runs `pm2 save`, waits up to 30 seconds for the
    service to take the state lock, asks it for a poll round and checks that
@@ -707,6 +720,10 @@ Failures are logged and never block the uninstall. Keep the data directory (no
 ## Upgrade
 
 `zylos upgrade om-marketplace-client`
+
+On an Agent whose openmax already carries the built-in Market client, the
+upgrade keeps this client running and the post-upgrade hook prints a notice to
+remove it.
 
 ## Development
 

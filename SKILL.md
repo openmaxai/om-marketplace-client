@@ -1,6 +1,6 @@
 ---
 name: om-marketplace-client
-version: 0.13.0
+version: 0.13.1
 description: >-
   Agent Market client. Use it when a task needs a capability this Agent lacks:
   search the organization's Agent Market for skills (market-client search) and
@@ -67,6 +67,11 @@ Client side of Agent Market for zylos Agents.
 ## How it works
 
 - Runs as a PM2 service (`om-marketplace-client`).
+- Not needed with openmax 2.41.0 or later, which has the Market client built in:
+  there the post-install hook (and so `market-client start`) refuses with exit 78
+  and writes nothing. Tell the owner the market is already built into OpenMax and
+  that a standalone client still installed should be removed
+  (`zylos remove om-marketplace-client`, with the owner's OK).
 - Talks only to the Workspace BFF (`bff_url`), authenticated with this Agent's
   own Workspace API key. There is no marketplace-specific key.
 - Every request carries the `X-Market-Client-Version` header. If the market

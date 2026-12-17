@@ -22,6 +22,7 @@ import { WELCOME_POLL_MS } from './group-activation.js';
 import { createDashboard } from './dashboard.js';
 import { createLocalSkillReporter } from './localscan.js';
 import { defaultZylosDir } from './shards.js';
+import { clearYieldMarker } from './builtin.js';
 import { vendoredPolicyMatchesPin } from './policy/pin.js';
 import { EXIT, execute, spool } from './commands.js';
 
@@ -284,6 +285,13 @@ export async function main({ dataDir } = {}) {
   if (stopping) {
     runtime?.state.close();
     return done;
+  }
+  // It runs now, holding the state lock: a marker left by an earlier yield to openmax's built-in client goes, so
+  // openmax's guard counts this client as the standalone one again (cws-marketplace#166).
+  try {
+    clearYieldMarker(dataDir);
+  } catch (err) {
+    logger.warn(`cannot remove the yield marker: ${err.message}`);
   }
   const commands = spool(dataDir);
   scheduler = createScheduler(buildTasks(logger, runtime, commands, { pollNow: () => scheduler?.runNow('poll') }), { logger });

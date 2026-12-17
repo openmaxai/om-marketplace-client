@@ -184,6 +184,69 @@ test('without a config the data dir lock is still required', async (t) => {
   s.state.close();
 });
 
+// openmax with the built-in Market client: its module entry file, and a version that embeds it.
+const builtinOpenmax = (zylosDir) => {
+  const dir = path.join(zylosDir, '.claude', 'skills', 'openmax');
+  fs.mkdirSync(path.join(dir, 'src', 'market'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'market', 'main.js'), '');
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '2.43.0' }));
+};
+
+test('a refused install removed next to the built-in client leaves its market skills in place', () => {
+  const home = tmpHome();
+  const dataDir = path.join(home, 'd');
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'pm2'), '#!/bin/sh\n', { mode: 0o755 });
+  const zylosDir = path.join(home, 'zylos');
+  builtinOpenmax(zylosDir);
+  const skill = path.join(zylosDir, '.claude', 'skills', 'market--demo');
+  markedSkill(skill);
+  const r = runHook('pre-uninstall.js', { env: { ...baseEnv(dataDir), PATH: bin } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(skill, '.market-managed')), 'the built-in client\'s skill is still there');
+  assert.ok(!fs.existsSync(path.join(dataDir, 'quarantine')));
+  assert.match(r.stdout, /skills left in place: the Agent Market client built into openmax 2\.43\.0/);
+});
+
+test('a yielded client removed next to the built-in client leaves skills in place but clears its own content', async (t) => {
+  const s = await setup(t, recordAll);
+  s.state.close();
+  builtinOpenmax(s.zylosDir);
+  const lines = [];
+  assert.equal(await preUninstall(opts(s, { log: (l) => lines.push(l) })), true);
+  assert.ok(fs.existsSync(path.join(s.skillsDir, 'market--demo', '.market-managed')), 'a skill still in this client\'s inventory stays');
+  assert.ok(!fs.existsSync(path.join(s.dataDir, 'quarantine', 'market--demo')));
+  assert.ok(lines.some((l) => l.startsWith('skills left in place')));
+  assert.ok(fs.existsSync(path.join(s.dataDir, 'quarantine', ADOPTION, 'inject.md')), 'its own templates are still quarantined');
+  assert.deepEqual(declarations(s.zylosDir), []);
+  assert.ok(Object.values(readSlots(s.dataDir)).every((v) => v === null));
+});
+
+test('a corrupt inventory next to the built-in client does not fall back to moving every marked skill', async (t) => {
+  const s = await setup(t, recordAll);
+  markedSkill(path.join(s.skillsDir, 'market--other'), U(3));
+  fs.writeFileSync(path.join(s.state.dir, 'installs.json'), '{broken');
+  s.state.close();
+  builtinOpenmax(s.zylosDir);
+  assert.equal(await preUninstall(opts(s)), true);
+  assert.ok(fs.existsSync(path.join(s.skillsDir, 'market--demo', '.market-managed')));
+  assert.ok(fs.existsSync(path.join(s.skillsDir, 'market--other', '.market-managed')));
+  assert.ok(!fs.existsSync(path.join(s.dataDir, 'quarantine', 'market--demo')));
+  assert.ok(!fs.existsSync(path.join(s.dataDir, 'quarantine', 'market--other')));
+});
+
+test('an openmax without the built-in client does not stop skills from being quarantined', async (t) => {
+  const s = await setup(t, recordAll);
+  s.state.close();
+  const dir = path.join(s.zylosDir, '.claude', 'skills', 'openmax');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '2.40.3' }));
+  assert.equal(await preUninstall(opts(s)), true);
+  assert.ok(!fs.existsSync(path.join(s.skillsDir, 'market--demo')));
+  assert.ok(fs.existsSync(path.join(QDIR(s.dataDir), '.market-managed')));
+});
+
 function sleeper() {
   const c = spawn('sleep', ['30'], { stdio: 'ignore' });
   return c;
